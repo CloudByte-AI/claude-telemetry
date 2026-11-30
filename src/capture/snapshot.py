@@ -32,8 +32,11 @@ Rules:
     byte-order mark (UTF-8, UTF-16, UTF-32: Windows PowerShell 5.1 writes UTF-16) is text
   - notes (kind "note") say where changes may be unseen: a background command (its changes
     land after the hook), a command that ends in a repo that was not snapshotted, a repo
-    skipped for the rest of the session because its status was slow (over SLOW_SECONDS,
-    SLOW_STRIKES times) or too big
+    skipped for SKIP_SECONDS because its status was slow (over SLOW_SECONDS, SLOW_STRIKES
+    times in a row), timed out or listed too many changes. The note's `until` says when the
+    repo is tried again. (Before 30 Nov 2026 the skip lasted the rest of the session and slow
+    calls added up over the whole session: two slow statuses days apart switched shell capture
+    off for days in a long session.)
 
 Git runs read-only (--no-optional-locks: never takes the user's index lock), with no window and
 no stdin. Never raises, never prints. Stdlib only.
@@ -50,8 +53,9 @@ import time
 SHELL_TOOLS = frozenset({"Bash", "PowerShell"})
 SHELL_DIRNAME = "shell"
 STATUS_TIMEOUT = 3.0
-SLOW_SECONDS = 0.5
-SLOW_STRIKES = 2
+SLOW_SECONDS = 1.0                  # was 0.5; a status normally takes 0.2-0.35 s on Windows
+SLOW_STRIKES = 2                    # in a row: a status within SLOW_SECONDS clears them
+SKIP_SECONDS = 600                  # a slow, timed-out or oversized repo is skipped this long, then tried again
 MAX_COPY_FILE = 8_000_000           # F21: was 1 MB, so a shell copy of a 1.17 MB file got no lines
 MAX_COPY_TOTAL = 32_000_000
 MAX_ENTRIES = 5_000
@@ -252,36 +256,80 @@ def _head_blobs(root: str, shas) -> dict:
 
 # ── Session state: slow repos ─────────────────────────────────────────────────
 
-def _skipped(session_id, root: str) -> bool:
+def _repo_key(root: str) -> str:
+    return os.path.normcase(os.path.abspath(root))
+
+
+def _skip_map(state: dict) -> dict:
+    """{repo key: until (epoch seconds)}. The old format (a list: skipped for the session) counts
+    as nothing skipped, so a session flagged before the cool-down existed is captured again."""
+    skipped = state.get("skipped")
+    return skipped if isinstance(skipped, dict) else {}
+
+
+def _skipped(session_id, root: str, now: float) -> bool:
+    """True while this repo's skip (SKIP_SECONDS from when it was flagged) lasts."""
     state = _load_json(_session_path(session_id)) or {}
-    return any(_same_path(root, r) for r in state.get("skipped", []))
+    until = _skip_map(state).get(_repo_key(root))
+    return isinstance(until, (int, float)) and now < until
 
 
-def _strike(session_id, root: str, force: bool = False) -> bool:
-    """Count a slow status for this repo; True when the repo is now skipped for the session."""
+def _strike(session_id, root: str, now: float, force: bool = False):
+    """Count a slow status for this repo. When it is the SLOW_STRIKES-th in a row (or `force`: a
+    timeout, too many changes), the repo is skipped until now + SKIP_SECONDS and that time is
+    returned; else None."""
     path = _session_path(session_id)
     state = _load_json(path) or {}
     strikes = state.setdefault("strikes", {})
-    key = os.path.normcase(os.path.abspath(root))
+    key = _repo_key(root)
     strikes[key] = strikes.get(key, 0) + 1
-    skip = force or strikes[key] >= SLOW_STRIKES
-    if skip and key not in state.setdefault("skipped", []):
-        state["skipped"].append(key)
+    until = None
+    if force or strikes[key] >= SLOW_STRIKES:
+        until = now + SKIP_SECONDS
+        skipped = _skip_map(state)
+        skipped[key] = until
+        state["skipped"] = skipped
+        strikes[key] = 0                                  # after the skip it starts over
     try:
         _write_atomic(path, json.dumps(state).encode("utf-8"))
     except OSError:
         pass
-    return skip
+    return until
 
 
-def _note(payload: dict, client: str, now: float, reason: str, repo) -> dict:
+def _fast(session_id, root: str) -> None:
+    """A status within SLOW_SECONDS: slow statuses before it no longer count (they must be in a row)."""
+    path = _session_path(session_id)
+    state = _load_json(path)
+    key = _repo_key(root)
+    if not state or not state.get("strikes", {}).get(key):
+        return                                            # nothing to clear: no write
+    state["strikes"][key] = 0
+    try:
+        _write_atomic(path, json.dumps(state).encode("utf-8"))
+    except OSError:
+        pass
+
+
+def _slow_check(session_id, root: str, seconds: float, now: float):
+    """After a status that answered: the skip's end time when this made the repo skipped, else None."""
+    if seconds > SLOW_SECONDS:
+        return _strike(session_id, root, now)
+    _fast(session_id, root)
+    return None
+
+
+def _note(payload: dict, client: str, now: float, reason: str, repo, until: float | None = None) -> dict:
     from src.capture.edits import FORMAT_VERSION, _iso
-    return {
+    note = {
         "v": FORMAT_VERSION, "kind": "note", "time": _iso(now), "client": client,
         "session_id": payload.get("session_id"), "prompt_id": payload.get("prompt_id"),
         "tool_use_id": payload.get("tool_use_id"), "tool_name": payload.get("tool_name"),
         "cwd": payload.get("cwd"), "repo": repo, "reason": reason,
     }
+    if until is not None:
+        note["until"] = _iso(until)                       # shell changes there are unseen until then
+    return note
 
 
 # ── Before ────────────────────────────────────────────────────────────────────
@@ -343,21 +391,22 @@ def _before_repo(payload: dict, client: str, profile, now: float, root: str, not
     """One repo's status and copies: (outcome, {root, head, entries, copies} or None). Notes are
     appended to `notes`; budget[0] is the bytes copied so far in this call (MAX_COPY_TOTAL)."""
     session_id = payload.get("session_id")
-    if _skipped(session_id, root):
+    if _skipped(session_id, root, now):
         return "skipped", None
     status = _status(root)
     if status == "timeout":
-        _strike(session_id, root, force=True)
-        notes.append(_note(payload, client, now, "slow_repo", root))
+        until = _strike(session_id, root, now, force=True)
+        notes.append(_note(payload, client, now, "slow_repo", root, until))
         return "slow", None
     if status is None:
         return "git_failed", None
     entries, head, seconds = status
-    if seconds > SLOW_SECONDS and _strike(session_id, root):
-        notes.append(_note(payload, client, now, "slow_repo", root))
+    until = _slow_check(session_id, root, seconds, now)
+    if until is not None:
+        notes.append(_note(payload, client, now, "slow_repo", root, until))
     if len(entries) > MAX_ENTRIES:
-        _strike(session_id, root, force=True)
-        notes.append(_note(payload, client, now, "too_many_changes", root))
+        until = _strike(session_id, root, now, force=True)
+        notes.append(_note(payload, client, now, "too_many_changes", root, until))
         return "too_many", None
 
     from src.capture.edits import excluded
@@ -597,14 +646,15 @@ def take_after(payload: dict, client: str, profile, now: float, failed: bool = F
             root = repo["root"]
             status = _status(root)
             if status == "timeout":
-                _strike(state.get("session_id"), root, force=True)
-                notes.append(_note(payload, client, now, "slow_repo", root))
+                until = _strike(state.get("session_id"), root, now, force=True)
+                notes.append(_note(payload, client, now, "slow_repo", root, until))
                 continue
             if status is None:
                 continue
             entries_now, head_now, seconds = status
-            if seconds > SLOW_SECONDS and _strike(state.get("session_id"), root):
-                notes.append(_note(payload, client, now, "slow_repo", root))
+            until = _slow_check(state.get("session_id"), root, seconds, now)
+            if until is not None:
+                notes.append(_note(payload, client, now, "slow_repo", root, until))
             records += _changed_records(payload, client, profile, now, failed, repo, entries_now, head_now)
         return _pair_moves(records) + notes
     except Exception:
