@@ -45,6 +45,23 @@ def _payload(raw: bytes):
     return payload if isinstance(payload, dict) else None
 
 
+def local_path(path, windows: bool | None = None):
+    """A folder as this OS spells it, or None when empty.
+
+    On Windows Cursor writes `workspace_roots` as URI paths, "/c:/Users/me/repo" (seen live on
+    Cursor 3.24.12, 1 Dec 2026), and os.path reads that as "C:\\c:\\Users\\me\\repo", so no repo
+    was found. Its shell hooks send an empty `cwd`, which made that root the only folder a shell
+    snapshot had: every Cursor shell edit on Windows was missed. The slash before the drive
+    letter is dropped; any other path is returned as it is."""
+    if not isinstance(path, str) or not path:
+        return None
+    if windows is None:
+        windows = os.name == "nt"
+    if windows and len(path) >= 3 and path[0] in "/\\" and path[1].isalpha() and path[2] == ":":
+        return path[1:]
+    return path
+
+
 def normalise(payload: dict, tool_name: str | None = None) -> dict:
     """Cursor's payload in the shape edits.py and snapshot.py read."""
     tool_input = payload.get("tool_input") if isinstance(payload.get("tool_input"), dict) else {}
@@ -55,7 +72,8 @@ def normalise(payload: dict, tool_name: str | None = None) -> dict:
         "prompt_id": payload.get("generation_id"),
         "tool_use_id": payload.get("tool_use_id"),
         "tool_name": tool_name or payload.get("tool_name"),
-        "cwd": tool_input.get("cwd") or payload.get("cwd") or (roots[0] if roots else None),
+        "cwd": (local_path(tool_input.get("cwd")) or local_path(payload.get("cwd"))
+                or (local_path(roots[0]) if roots else None)),
         "duration_ms": payload.get("duration"),
         "tool_input": {**tool_input, "command": command} if command else tool_input,
         "tool_response": {},
