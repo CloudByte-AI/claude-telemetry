@@ -11,9 +11,14 @@ guardrails code cannot be imported (_check_failed).
     python -m src.hook_entry claude post_tool_use
     python -m src.hook_entry cursor before_shell_execution
 
-`claude post_tool_use` is the one post-execution hook here: it opens the window
-of a remembered approval once an asked-about tool has run (approvals.py), and
-never fails closed, since it decides nothing.
+`claude` (PreToolUse) also takes a shell call's before-snapshot (src/capture/)
+before the check; it prints nothing and cannot change the answer.
+
+`claude post_tool_use` is the post-execution hook: it records what a tool call
+changed in files (src/capture/), opens the window of a remembered approval once
+an asked-about tool has run (approvals.py), and never fails closed, since it
+decides nothing. `claude post_tool_use_failure` records what a failed shell call
+changed (hooks/capture-hooks.json).
 
 `claude model_switch | model_switched | agent_model` are the model-access hooks
 (hooks/model-hooks.json, src/handlers/model_access.py). They fail open: a
@@ -27,6 +32,10 @@ USAGE = "Usage: python -m src.hook_entry <claude|cursor> [hook_name]"
 # `claude post_tool_use`: shown asks that ran (src/guardrails/asks.py) and
 # remembered approvals (src/guardrails/approvals.py).
 POST_TOOL_USE = "post_tool_use"
+# `claude post_tool_use_failure`: a failed shell call's after-snapshot (src/capture/).
+POST_TOOL_USE_FAILURE = "post_tool_use_failure"
+# Cursor guardrails hooks that also take edit evidence's "before" (src/capture/cursor.py).
+_CURSOR_CAPTURE_HOOKS = ("pre_tool_use", "before_shell_execution")
 # Model-access hooks -> what each prints when it has no opinion. PostModelSwitch
 # prints nothing: its stdout would be added to Claude's context.
 _MODEL_HOOKS = {"model_switch": "{}", "model_switched": None, "agent_model": "{}"}
@@ -109,8 +118,23 @@ def main(argv: list[str]) -> int:
     if platform == "claude" and len(argv) > 1 and argv[1] == POST_TOOL_USE:
         return _post_tool_use()
 
+    if platform == "claude" and len(argv) > 1 and argv[1] == POST_TOOL_USE_FAILURE:
+        return _post_tool_use_failure()
+
     if platform == "claude" and len(argv) > 1 and argv[1] in _MODEL_HOOKS:
         return _model_hook(argv[1])
+
+    # Claude Code PreToolUse: a shell call's before-snapshot first (src/capture/), with the
+    # input read once here and handed to the guardrails check below.
+    raw = None
+    if platform == "claude" and len(argv) == 1:
+        raw = _read_stdin()
+        _capture_shell_before(raw)
+
+    # Cursor preToolUse (file tools) and beforeShellExecution: the same, for Cursor.
+    if platform == "cursor" and len(argv) > 1 and argv[1] in _CURSOR_CAPTURE_HOOKS:
+        raw = _read_stdin()
+        _capture_cursor_before(raw, argv[1])
 
     if _is_inactive():
         print(_NO_OPINION[platform])
@@ -126,7 +150,7 @@ def main(argv: list[str]) -> int:
         return _check_failed(platform, exc)
 
     if platform == "claude":
-        return handle_pre_tool_use()
+        return handle_pre_tool_use(raw)
 
     # A copy that is another client's install (Cursor also runs our hooks from
     # the Claude Code install) still decides - its answer can only add a deny,
@@ -137,7 +161,7 @@ def main(argv: list[str]) -> int:
         print(stand_down_notice(owner, CURSOR) + " (guardrails still checked, not recorded)",
               file=sys.stderr)
 
-    return dispatch(argv[1] if len(argv) > 1 else "", record=owner is None)
+    return dispatch(argv[1] if len(argv) > 1 else "", record=owner is None, raw=raw)
 
 
 def _has_entries(parts: tuple, suffix: str) -> bool:
@@ -172,22 +196,80 @@ def _drain_stdin() -> None:
         pass
 
 
+def _read_stdin() -> bytes:
+    """The whole hook input as bytes; empty when it cannot be read. Like
+    src.guardrails.hook_input: the byte stream when there is one (a BOM survives for the
+    parser to strip), else the text stream, encoded."""
+    stream = sys.stdin
+    try:
+        buffer = getattr(stream, "buffer", None)
+        if buffer is not None:
+            return buffer.read()
+        text = stream.read()
+        return text.encode("utf-8") if isinstance(text, str) else bytes(text or b"")
+    except Exception:
+        return b""
+
+
+def _capture_edit(raw: bytes, failed: bool = False) -> None:
+    """Edit evidence (src/capture/): only calls that changed files do any work. Never raises."""
+    try:
+        from src.capture.hook import capture_post_tool_use
+        capture_post_tool_use(raw, "claude", failed=failed)
+    except Exception:
+        pass
+
+
+def _capture_shell_before(raw: bytes) -> None:
+    """A shell call's before-snapshot (src/capture/snapshot.py). Never raises, never prints,
+    so it cannot change the guardrails answer that follows."""
+    try:
+        from src.capture.hook import capture_pre_tool_use
+        capture_pre_tool_use(raw, "claude")
+    except Exception:
+        pass
+
+
+def _capture_cursor_before(raw: bytes, hook: str) -> None:
+    """Cursor: copy the file a write is about to change, or snapshot the repo a shell command
+    starts in (src/capture/cursor.py). Only Cursor's own install records, so a copy that is
+    another client's install skips it. Never raises, never prints."""
+    try:
+        from src.common.install_owner import CURSOR, foreign_owner
+        if foreign_owner(CURSOR) is None:
+            from src.capture.cursor import capture_before
+            capture_before(raw, hook)
+    except Exception:
+        pass
+
+
+def _post_tool_use_failure() -> int:
+    """
+    Claude Code PostToolUseFailure (hooks/capture-hooks.json): a shell command that failed
+    can still have changed files, so its after-snapshot is taken here. Prints nothing,
+    exits 0.
+    """
+    _capture_edit(_read_stdin(), failed=True)
+    return 0
+
+
 def _post_tool_use() -> int:
     """
-    Claude Code PostToolUse: record that an asked-about call ran, and turn an
-    approved ask into an approval window (src/handlers/post_tool_use.py). It
-    decides nothing, so unlike PreToolUse it never fails closed: whatever goes
-    wrong, it prints nothing and exits 0.
+    Claude Code PostToolUse: record what an edit tool changed (src/capture/),
+    then record that an asked-about call ran and turn an approved ask into an
+    approval window (src/handlers/post_tool_use.py). It decides nothing, so
+    unlike PreToolUse it never fails closed: whatever goes wrong, it prints
+    nothing and exits 0.
     """
+    raw = _read_stdin()
+    _capture_edit(raw)
     if _is_inactive() or not (_has_shown_asks() or _has_pending_approvals()):
-        _drain_stdin()
         return 0
     try:
         from src.handlers.post_tool_use import handle_post_tool_use
     except Exception:
-        _drain_stdin()
         return 0
-    return handle_post_tool_use()
+    return handle_post_tool_use(raw)
 
 
 def _model_hook(command: str) -> int:

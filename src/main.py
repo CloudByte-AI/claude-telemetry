@@ -40,7 +40,6 @@ from src.handlers.session_end import handle_session_end
 from src.observations.writer import save_observation, was_rejected
 from src.common.obs_salvage import salvage_obs_args
 import json as _json
-import glob as _glob
 from src.common.text_repair import fix_text as _fix_text
 
 # Initialize logger
@@ -179,9 +178,12 @@ def stop() -> None:
         from src.integrations.claude.prompt_response import (
             extract_prompt_response_pairs,
             convert_pairs_to_db_format,
+            non_prompt_tool_groups,
         )
+        from src.core.prompt_match import find_db_prompt, write_non_prompt_tools
         from src.db.writers import DatabaseWriter
-        from src.integrations.claude.reader import get_claude_dir, read_jsonl_file, normalize_project_name
+        from src.integrations.claude.reader import get_claude_dir, normalize_project_name
+        from src.integrations.claude.transcript_window import read_window, apply_titles
         from src.db.schema import migrate_schema
         from src.db.manager import get_db_connection
         from src.common.time_utils import get_now_ist_iso, to_ist
@@ -235,51 +237,15 @@ def stop() -> None:
             logger.warning(f"JSONL file not found: {jsonl_path}")
             return
 
-        # Read events from JSONL - include subagent files if they exist
-        events = list(read_jsonl_file(jsonl_path))
+        # Read only what earlier runs have not fully processed (the whole file
+        # on the first run), plus the subagent files the pairing needs. See
+        # src/integrations/claude/transcript_window.py.
+        window = read_window(jsonl_path, "stop")
+        events = window.events
+        logger.info(f"Transcript {window.describe()}")
 
-        subagents_dir = str(jsonl_path).replace(".jsonl", "") + os.sep + "subagents"
-        if os.path.isdir(subagents_dir):
-            for subagent_file in _glob.glob(os.path.join(subagents_dir, "*.jsonl")):
-                try:
-                    with open(subagent_file, encoding="utf-8", errors="ignore") as sf:
-                        for line in sf:
-                            line = line.strip()
-                            if not line:
-                                continue
-                            try:
-                                events.append(json.loads(line))
-                            except Exception:
-                                continue
-                    logger.debug(f"Loaded subagent events from: {os.path.basename(subagent_file)}")
-                except Exception as exc:
-                    logger.warning(f"Failed reading subagent file {subagent_file}: {exc}")
-
-        # Scan events for session title records (ai-title and custom-title)
-        # Always overwrites when found (latest wins), preserves when not found (COALESCE)
-        ai_title = None
-        custom_title = None
-        for event in events:
-            if event.get("type") == "ai-title":
-                ai_title = event.get("aiTitle")
-            elif event.get("type") == "custom-title":
-                custom_title = event.get("customTitle")
-
-        if ai_title or custom_title:
-            try:
-                _title_conn = get_db_connection()
-                _title_cursor = _title_conn.cursor()
-                _title_cursor.execute(
-                    """UPDATE SESSION
-                       SET ai_title     = COALESCE(?, ai_title),
-                           custom_title = COALESCE(?, custom_title)
-                       WHERE session_id = ?""",
-                    (ai_title, custom_title, session_id),
-                )
-                _title_conn.commit()
-                logger.debug(f"Session titles updated - ai: {ai_title!r}, custom: {custom_title!r}")
-            except Exception as _te:
-                logger.warning(f"Could not update session titles: {_te}")
+        # Session titles (ai-title / custom-title): latest wins, COALESCE keeps earlier ones
+        apply_titles(session_id, events)
 
         pairs = extract_prompt_response_pairs(events)
 
@@ -305,8 +271,28 @@ def stop() -> None:
 
         logger.debug(f"Filtered {len(pairs) - len(filtered_pairs)} hook output pairs from {len(pairs)} total")
 
+        # Tool calls Claude made in turns that are not prompts (a background agent or task
+        # reporting back): stored under the session's prompt at that time
+        # (src/core/prompt_match.py). Such a turn has no prompt/response pair of its own, so this
+        # also runs when there is no pair.
+        non_prompt_groups = non_prompt_tool_groups(events)
+
+        def _store_non_prompt_tools() -> int:
+            if not non_prompt_groups:
+                return 0
+            try:
+                return write_non_prompt_tools(get_db_connection().cursor(), DatabaseWriter(), session_id,
+                                                non_prompt_groups, skip_tool_names={MCP_OBS_TOOL})
+            except Exception as _ne:
+                logger.warning(f"Could not store the tool calls of non-prompt turns: {_ne}")
+                return 0
+
         if not filtered_pairs:
             logger.debug("No non-hook prompt/response pairs found")
+            _stored = _store_non_prompt_tools()
+            if _stored:
+                logger.info(f"Stored {_stored} tool call(s) from turns that were not prompts")
+            window.commit()
             return
 
         # ── Process ALL unwritten pairs ───────────────────────────────────────────
@@ -319,11 +305,7 @@ def stop() -> None:
         # Fix: iterate ALL pairs and skip any whose message_id is already in RESPONSE.
         # This processes every unwritten pair in one invocation, regardless of how
         # many future pairs the JSONL already contains when the hook reads it.
-        import re as _re
         import time
-
-        def _norm(text: str) -> str:
-            return _re.sub(r'\s+', ' ', (text or '').strip().lower())
 
         # Convert ALL pairs to DB format once (per-pair filtering happens below)
         db_data = convert_pairs_to_db_format(pairs)
@@ -351,42 +333,19 @@ def stop() -> None:
 
             jsonl_prompt_id = current_pair["prompt_id"]
             prompt_text = _fix_text(current_pair.get("prompt", ""))
-            prompt_text_norm = _norm(prompt_text)
             logger.info(
                 f"Processing unwritten pair: prompt_id={jsonl_prompt_id}, "
                 f"msg={pair_message_id}, prompt=\"{prompt_text[:50]}\""
             )
 
             # ── DB matching: find or create USER_PROMPT record ─────────────────
-            # Fetch recent unresponded prompts and compare in Python so both sides
-            # use identical whitespace normalization.
-            cursor.execute("""
-                SELECT p.prompt_id, p.prompt FROM USER_PROMPT p
-                LEFT JOIN RESPONSE r ON r.prompt_id = p.prompt_id
-                WHERE p.session_id = ? AND r.message_id IS NULL
-                ORDER BY p.timestamp DESC LIMIT 30
-            """, (session_id,))
-            candidates = cursor.fetchall()
-
-            db_prompt_id = None
+            # The row already bound to this transcript prompt, else a text match among
+            # the session's unanswered rows not bound to any transcript prompt yet
+            # (src/core/prompt_match.py).
+            db_prompt_id = find_db_prompt(cursor, session_id, jsonl_prompt_id, prompt_text)
             prompt_created = False
-
-            # Pass 1: normalized exact match
-            for cand_id, cand_text in candidates:
-                if _norm(cand_text) == prompt_text_norm:
-                    db_prompt_id = cand_id
-                    logger.info(f"Found DB prompt_id (norm-exact): {db_prompt_id} (JSONL: {jsonl_prompt_id})")
-                    break
-
-            # Pass 2: fuzzy substring match
-            if not db_prompt_id:
-                logger.info(f"Norm-exact not found for: \"{prompt_text[:50]}\", trying fuzzy match...")
-                for cand_id, cand_text in candidates:
-                    cand_norm = _norm(cand_text)
-                    if prompt_text_norm in cand_norm or cand_norm in prompt_text_norm:
-                        db_prompt_id = cand_id
-                        logger.info(f"Fuzzy match found: {db_prompt_id}")
-                        break
+            if db_prompt_id:
+                logger.info(f"Found DB prompt_id: {db_prompt_id} (JSONL: {jsonl_prompt_id})")
 
             # Pass 3: create new record
             if not db_prompt_id:
@@ -439,7 +398,9 @@ def stop() -> None:
                     prompt_rec = current_pair.get("prompt_rec", {})
                     cursor.execute(
                         """UPDATE USER_PROMPT
-                           SET jsonl_prompt_id = ?,
+                           -- Fills an empty binding only: a row bound to another
+                           -- transcript prompt is never re-bound.
+                           SET jsonl_prompt_id = COALESCE(jsonl_prompt_id, ?),
                                timestamp = ?,
                                parent_uuid = COALESCE(parent_uuid, ?),
                                entrypoint = ?,
@@ -512,6 +473,13 @@ def stop() -> None:
 
             logger.info(f"Pair {jsonl_prompt_id[:8]} stored: {pair_counts}")
 
+            # A reply that should have been stored but is not: read this prompt
+            # again next time, as the full read did.
+            if any(r["prompt_id"] == jsonl_prompt_id for r in db_data.get("responses", [])):
+                cursor.execute("SELECT 1 FROM RESPONSE WHERE message_id = ? LIMIT 1", (pair_message_id,))
+                if not cursor.fetchone():
+                    window.hold(jsonl_prompt_id)
+
             # ── Save MCP record_observation calls to HOOK_OBSERVATION ─────────
             logger.debug("Observation capture handled by MCP tool (record_observation)")
             try:
@@ -549,7 +517,15 @@ def stop() -> None:
             except Exception as obs_error:
                 logger.warning(f"MCP observation save failed: {obs_error}")
 
+        _stored = _store_non_prompt_tools()
+        if _stored:
+            total_counts["tools"] += _stored
+            logger.info(f"Stored {_stored} tool call(s) from turns that were not prompts")
+
         logger.info(f"Stop hook totals: {total_counts}")
+
+        # Everything read is stored (or held): save where the next run starts.
+        window.commit()
 
         # ── Response security scan (on last processed pair) ──────────────────────
         # Runs after all DB writes. Response is never blocked - findings are

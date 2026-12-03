@@ -1,9 +1,10 @@
 {
   "name": "claude-telemetry",
-  "version": "0.1.50",
+  "version": "0.1.51",
   "description": "Claude Telemetry - Observability stack for claude - Prompt, Observability, Tokens.",
   "author": {
     "name": "CloudByte-AI"
   },
-  "hooks": "./hooks/model-hooks.json"
+  "hooks": ["./hooks/model-hooks.json", "./hooks/capture-hooks.json"],
+  "skills": "./claude-skills/"
 }
