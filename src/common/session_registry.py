@@ -81,6 +81,19 @@ def unregister(session_id: Optional[str]) -> None:
         logger.warning(f"session_registry.unregister failed (session={session_id!r}): {exc}")
 
 
+def last_seen(session_id: Optional[str]):
+    """When the session last registered (a datetime), or None when it is not registered or
+    its entry cannot be read."""
+    if not session_id:
+        return None
+    try:
+        from datetime import datetime
+        data = json.loads(_entry_path(session_id).read_text(encoding="utf-8"))
+        return datetime.fromisoformat(data["last_seen"])
+    except Exception:
+        return None
+
+
 def has_other_active_sessions(exclude_session_id: Optional[str] = None) -> bool:
     """
     Return True if any OTHER session is still active (fresh, non-stale entry).

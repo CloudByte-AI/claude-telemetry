@@ -3,21 +3,35 @@
 MCP server launcher - cross-platform, venv-aware.
 
 Start modes (tried in order):
-  1. Venv python  - used when .venv is ready; supports any future project deps
+  1. Venv python  - used when .venv is ready and its python runs (checked with
+                    `python -I -c 0` first); supports any future project deps
   2. Direct exec  - fallback when venv not yet built, or when the venv python
-                    cannot be started (for example a Windows App Control block);
+                    cannot be started (for example a Windows App Control block),
+                    or starts and fails at once, or does not answer in time;
                     works because server.py is stdlib-only
+
+A .venv whose python starts and fails at once (its base Python was uninstalled:
+"No Python at ...") is moved aside, so the next hook's `uv run` creates a fresh one
+and the package repair fills it: on Windows uv does not rebuild such an environment
+itself, and every hook would exit 2. Never in a development checkout (.git), and not
+while the signed-Python move is rebuilding the environment.
 
 On Windows this launcher also keeps the plugin environment on a signed Python
 (src/common/windows_signed_python.py). It runs on uv's interpreter, not on the
 environment's launcher, so it still runs when Windows blocks that launcher and
 every hook fails; it then starts the move, or tells the user what to install.
 
-Claude Code calls this via:
-    uv run --no-project "${CLAUDE_PLUGIN_ROOT}/scripts/start_mcp.py"
+Claude Code calls this via (.mcp.json at the plugin root):
+    uv tool run python "${CLAUDE_PLUGIN_ROOT}/scripts/start_mcp.py"
 
-Cursor calls this via the same script, mcp.json at the plugin root:
-    uv run --no-project "${CURSOR_PLUGIN_ROOT}/scripts/start_mcp.py"
+Cursor calls this via the same script (.cursor/mcp.json):
+    uv tool run python "${CURSOR_PLUGIN_ROOT}/scripts/start_mcp.py"
+
+`uv tool run python` (uv 0.5.26 or newer) runs this file on a Python of uv's own choosing,
+in a cached environment, and never uses the session's project environment. `uv run
+--no-project` would use the active virtual environment or a .venv in the session's working
+folder, so a project whose .venv python cannot start (broken, or refused by Windows) would
+stop the server from starting at all, before this launcher could fall back.
 
 SessionStart / UserPromptSubmit hooks build the venv in the background (300s timeout).
 On the next Claude restart the launcher automatically switches to full venv mode.
@@ -25,6 +39,7 @@ On the next Claude restart the launcher automatically switches to full venv mode
 
 import os
 import runpy
+import shutil
 import subprocess
 import sys
 import threading
@@ -45,6 +60,62 @@ def _venv_python() -> Path:
 # Long enough for the first hook of a fresh install or update to have built the
 # environment, which happens after this launcher starts.
 RECHECK_DELAY_SECONDS = 45
+ENVIRONMENT_POLL_SECONDS = 1.0
+# A python that does not start within this is not used; it is not called broken either.
+PROBE_TIMEOUT_SECONDS = 15
+POLICY_BLOCK_ERRORS = (4551, 1260)      # App Control policy; blocked by group policy
+PARK_ATTEMPTS = 5
+_NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0     # CREATE_NO_WINDOW
+
+
+def _probe(python: Path) -> tuple[str, str]:
+    """
+    Whether the environment's python can run: ("runs", ""), ("blocked", why) when
+    Windows refuses to start it, ("broken", why) when it starts and fails at once or
+    is not a program, ("unknown", why) when it does not answer in time. Its stdin is
+    never the server's pipe.
+    """
+    try:
+        result = subprocess.run([str(python), "-I", "-c", "0"], stdin=subprocess.DEVNULL,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                                timeout=PROBE_TIMEOUT_SECONDS, creationflags=_NO_WINDOW)
+    except subprocess.TimeoutExpired:
+        return "unknown", f"no answer in {PROBE_TIMEOUT_SECONDS}s"
+    except OSError as exc:
+        blocked = getattr(exc, "winerror", None) in POLICY_BLOCK_ERRORS
+        return ("blocked" if blocked else "broken"), str(exc)
+    if result.returncode == 0:
+        return "runs", ""
+    lines = result.stderr.decode("utf-8", "replace").strip().splitlines()
+    return "broken", lines[-1] if lines else f"exit code {result.returncode}"
+
+
+def _park_broken_environment() -> bool:
+    """Move PLUGIN_ROOT/.venv aside and delete it (see the module docstring). True when it
+    was moved. Never raises."""
+    try:
+        if (PLUGIN_ROOT / ".git").exists():
+            return False
+        try:
+            if _signed_python_module().rebuild_in_progress(PLUGIN_ROOT):
+                return False
+        except Exception:
+            pass
+        parked = PLUGIN_ROOT / f".venv.broken-{int(time.time())}"
+        for attempt in range(PARK_ATTEMPTS):        # a scanner may hold a file for a moment
+            try:
+                os.replace(PLUGIN_ROOT / ".venv", parked)
+                break
+            except OSError:
+                if attempt == PARK_ATTEMPTS - 1:
+                    return False
+                time.sleep(0.2)
+        shutil.rmtree(parked, ignore_errors=True)   # what stays is removed with the other parked ones
+        print("CloudByte: the plugin's Python environment was broken; the next prompt recreates it.",
+              file=sys.stderr)
+        return True
+    except Exception:
+        return False
 
 
 def _signed_python_module():
@@ -56,13 +127,16 @@ def _signed_python_module():
 
 
 def _start_signed_python_check(trigger: str, launcher_blocked: bool = False,
-                               delay: float = 0.0) -> None:
+                               delay: float = 0.0, until_environment: bool = False) -> None:
     """
     Windows only: keep the environment on a signed Python. When Windows already
     blocks the environment's python, the check starts at once in its own
     process, because the client may close this launcher within a second (the
     session's first prompt was blocked); that process also shows the steps when
-    no signed Python is installed. Otherwise it runs later on a daemon thread.
+    no signed Python is installed. Otherwise it runs later on a daemon thread:
+    after `delay`, or with `until_environment` as soon as the environment's python
+    appears (at most `delay`), because the first hook of an update creates it on
+    uv's own Python, which Windows may block, and every prompt fails until the move.
     Writes nothing to stdout (the MCP channel). Never raises.
     """
     if sys.platform != "win32":
@@ -74,7 +148,11 @@ def _start_signed_python_check(trigger: str, launcher_blocked: bool = False,
             return
 
         def run() -> None:
-            time.sleep(delay)
+            deadline = time.monotonic() + delay
+            while time.monotonic() < deadline:
+                if until_environment and _venv_python().exists():
+                    break
+                time.sleep(ENVIRONMENT_POLL_SECONDS if until_environment else max(0.0, deadline - time.monotonic()))
             try:
                 signed.ensure_signed_environment(trigger, PLUGIN_ROOT)
             except Exception:
@@ -87,8 +165,9 @@ def _start_signed_python_check(trigger: str, launcher_blocked: bool = False,
 
 def main() -> None:
     python = _venv_python()
+    state, detail = _probe(python) if python.exists() else ("missing", "")
 
-    if python.exists():
+    if state == "runs":
         try:
             if sys.platform == "win32":
                 # Checks again once the session is running: a fresh install or
@@ -111,10 +190,18 @@ def main() -> None:
             # the standard library, so it runs in this interpreter instead.
             print(f"CloudByte: the plugin's Python could not start ({exc}); "
                   "running the observation server in the launcher's Python.", file=sys.stderr)
-            blocked = getattr(exc, "winerror", None) in (4551, 1260)
+            blocked = getattr(exc, "winerror", None) in POLICY_BLOCK_ERRORS
             _start_signed_python_check("mcp_blocked", launcher_blocked=blocked)
+    elif state == "missing":
+        _start_signed_python_check("mcp_recheck", delay=RECHECK_DELAY_SECONDS, until_environment=True)
     else:
-        _start_signed_python_check("mcp_recheck", delay=RECHECK_DELAY_SECONDS)
+        print(f"CloudByte: the plugin's Python could not start ({detail}); "
+              "running the observation server in the launcher's Python.", file=sys.stderr)
+        if state == "blocked":
+            _start_signed_python_check("mcp_blocked", launcher_blocked=True)
+        else:
+            parked = state == "broken" and _park_broken_environment()
+            _start_signed_python_check("mcp_recheck", delay=RECHECK_DELAY_SECONDS, until_environment=parked)
     # Fallback mode: venv not built yet, or its python cannot start - run
     # server.py directly. Works as long as server.py only needs stdlib.
     sys.path.insert(0, str(PLUGIN_ROOT))

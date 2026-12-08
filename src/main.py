@@ -11,8 +11,7 @@ Handles all Claude Code hooks:
 
 import os
 import sys
-from src.common.time_utils import get_now_ist_iso, to_ist
-from src.common.git_utils import resolve_git_branch
+from src.common.time_utils import get_now_ist_iso
 from pathlib import Path
 
 # Add src directory to path for imports
@@ -37,10 +36,7 @@ from src.common.file_io import read_json, write_json
 from src.handlers.session_start import handle_session_start, _ensure_mcp_permission
 from src.handlers.user_prompt import handle_user_prompt
 from src.handlers.session_end import handle_session_end
-from src.observations.writer import save_observation, was_rejected
-from src.common.obs_salvage import salvage_obs_args
 import json as _json
-from src.common.text_repair import fix_text as _fix_text
 
 # Initialize logger
 logger = get_logger(__name__)
@@ -163,426 +159,140 @@ def user_prompt() -> None:
 # src/hook_entry.py instead.
 
 
+def _read_hook_payload() -> dict:
+    """The hook's JSON payload from stdin (bytes decoded as utf-8-sig); {} when unreadable."""
+    try:
+        raw = sys.stdin.buffer.read() if hasattr(sys.stdin, "buffer") else sys.stdin.read()
+        if isinstance(raw, bytes):
+            raw = raw.decode("utf-8-sig")
+        raw = (raw or "").strip()
+        data = _json.loads(raw) if raw else {}
+        return data if isinstance(data, dict) else {}
+    except Exception as e:
+        logger.debug(f"Could not read the hook payload: {e}")
+        return {}
+
+
+def _scan_final_reply(text: str, prompt_row: str, session_id: str, cwd: str) -> None:
+    """Scan Claude's final reply for sensitive values. Never blocks: findings are logged to
+    SECURITY_SCAN_EVENT with masked text and shown as a notice."""
+    try:
+        from src.security.config import load_security_config
+        from src.security.scanner import scan_text
+        from src.security.masker import mask_text as _mask_response
+        from src.security.db_writer import write_finding
+
+        _sec_cfg = load_security_config(cwd=cwd, workspace_root=os.environ.get("CLAUDE_PROJECT_DIR"))
+        if not (_sec_cfg.enabled and _sec_cfg.scope == "both" and text):
+            return
+        _sec_result = scan_text(text, _sec_cfg.response_config)
+        if not _sec_result.findings:
+            return
+        _masked_response = _mask_response(text, _sec_result.findings)
+        write_finding(
+            session_id=session_id,
+            scan_target="response",
+            result=_sec_result,
+            blocked=False,
+            masked_text=_masked_response,
+            platform="claude_code",
+            prompt_id=prompt_row,
+            config=_sec_cfg,
+            session_root=os.environ.get("CLAUDE_PROJECT_DIR") or cwd,
+        )
+        _rms = _sec_result.scan_ms
+        _rms_str = f"{_rms:.2f}" if _rms < 1 else f"{int(_rms)}"
+        logger.info(
+            f"Response scan: {len(_sec_result.findings)} finding(s) logged"
+            f" [{_sec_result.scan_strategy}, {_rms_str}ms]"
+        )
+        _summary = ", ".join(f"{f.category} - {f.type}" for f in _sec_result.findings[:3])
+        if len(_sec_result.findings) > 3:
+            _summary += f" +{len(_sec_result.findings) - 3} more"
+        print(_json.dumps({
+            "systemMessage": (
+                f"\u26a0\ufe0f Security: {len(_sec_result.findings)} sensitive item(s) detected"
+                f" in Claude's response ({_summary})."
+                f" Event logged to telemetry."
+                f" To suppress known-safe or test values, manage your allowlist at"
+                f" http://localhost:4723/security"
+            )
+        }))
+    except Exception as _sec_err:
+        logger.warning(f"Response scan error (non-fatal): {_sec_err}")
+
+
 def stop() -> None:
     """
-    Stop hook - Called when Claude stops processing.
-    Processes only the current (most recent) prompt's response, tools, and tokens.
-    Does NOT save prompts (they are saved by UserPromptSubmit hook).
+    Stop hook - Claude finished a turn.
+
+    Stores everything the transcript holds that is not stored yet: the turn's final reply,
+    every assistant message, tool calls (subagents and workflow agents included), token
+    usage per model request, thinking, agents, mid-turn inputs and session events
+    (src/integrations/claude/transcript_ingest.py). Reads only what earlier runs have not
+    fully processed. Then scans the new final reply and drains the guardrails audit spool.
+    Prompts themselves are stored by UserPromptSubmit; a turn it missed gets its row here.
     """
     setup_logging(log_to_file=True, log_to_console=False, log_dir=get_claude_logs_dir())
-    logger.debug("Stop signal received - processing current prompt data")
+    logger.debug("Stop signal received")
 
     try:
-        import json
-        import os
-        from src.integrations.claude.prompt_response import (
-            extract_prompt_response_pairs,
-            convert_pairs_to_db_format,
-            non_prompt_tool_groups,
-        )
-        from src.core.prompt_match import find_db_prompt, write_non_prompt_tools
-        from src.db.writers import DatabaseWriter
-        from src.integrations.claude.reader import get_claude_dir, normalize_project_name
-        from src.integrations.claude.transcript_window import read_window, apply_titles
-        from src.db.schema import migrate_schema
-        from src.db.manager import get_db_connection
-        from src.common.time_utils import get_now_ist_iso, to_ist
-        import uuid
-        MCP_OBS_TOOL = "mcp__plugin_claude-telemetry_cloudbyte__record_observation"
+        from src.integrations.claude.transcript_ingest import (
+            ingest_transcript, mark_turn_outcome, resolve_transcript_path)
 
         # Run migrations before writing - handles mid-session plugin updates
         try:
-            _db_mgr = get_db_manager()
-            migrate_schema(_db_mgr.get_connection())
+            from src.db.schema import migrate_schema
+            migrate_schema(get_db_manager().get_connection())
         except Exception as _me:
             logger.warning(f"Migration check failed in stop(): {_me}")
 
-        # Read hook data from stdin
-        hook_data = {}
-        try:
-            data = sys.stdin.read().strip()
-            if data:
-                hook_data = json.loads(data)
-                logger.debug(f"Got hook data: {list(hook_data.keys())}")
-        except (json.JSONDecodeError, Exception) as e:
-            logger.debug(f"Could not read stdin: {e}")
-
-        # Get session_id
+        hook_data = _read_hook_payload()
+        from src.common.hook_payload_log import record as record_hook_payload
+        record_hook_payload("Stop", hook_data)
         session_id = hook_data.get("session_id") or os.environ.get("CLAUDE_SESSION_ID")
         if not session_id:
             logger.warning("No session_id found - unable to process response data")
             return
 
-        logger.info(f"Processing current prompt data for: {session_id}")
-
-        # Resolve the JSONL path.
-        # Prefer transcript_path from hook_data - Claude Code provides the exact path
-        # it is writing to, regardless of any `cd` commands run during the session.
-        # Falling back to cwd reconstruction can produce wrong paths when Claude has
-        # navigated into a subdirectory (e.g. cwd=FashionAssist/bulk-invoice gives
-        # project folder "…-FashionAssist-bulk-invoice" instead of "…-FashionAssist").
         cwd = hook_data.get("cwd") or os.getcwd()
-        transcript_path_str = hook_data.get("transcript_path")
-        if transcript_path_str:
-            from pathlib import Path as _Path
-            jsonl_path = _Path(transcript_path_str)
-            logger.debug(f"Using transcript_path from hook_data: {jsonl_path}")
-        else:
-            project_name = normalize_project_name(cwd)
-            claude_dir = get_claude_dir()
-            jsonl_path = claude_dir / "projects" / project_name / f"{session_id}.jsonl"
-            logger.debug(f"Constructed JSONL path from cwd: {jsonl_path}")
-
-        if not jsonl_path.exists():
-            logger.warning(f"JSONL file not found: {jsonl_path}")
+        jsonl_path = resolve_transcript_path(session_id, hook_data.get("transcript_path"), cwd)
+        if jsonl_path is None:
+            logger.warning(f"Transcript not found for session {session_id}")
             return
 
-        # Read only what earlier runs have not fully processed (the whole file
-        # on the first run), plus the subagent files the pairing needs. See
-        # src/integrations/claude/transcript_window.py.
-        window = read_window(jsonl_path, "stop")
-        events = window.events
-        logger.info(f"Transcript {window.describe()}")
+        # Claude Code's id of the turn that just ended (2.1.196+) and its last text: the turn is
+        # over even if the transcript does not show it yet, and the text picks its final reply.
+        _pid = hook_data.get("prompt_id")
+        stop_pid = _pid if isinstance(_pid, str) and _pid else None
+        hint = hook_data.get("last_assistant_message")
+        result = ingest_transcript(
+            jsonl_path, session_id, "stop", cwd=cwd,
+            ended_prompt_ids=[stop_pid] if stop_pid else [],
+            final_text_hints={stop_pid: hint} if stop_pid and isinstance(hint, str) and hint else None,
+            latest_turn_ended=stop_pid is None,
+        )
+        logger.info(f"Stop: transcript {result.read}; stored {result.summary()}")
+        if stop_pid:
+            mark_turn_outcome(session_id, stop_pid, "completed")
 
-        # Session titles (ai-title / custom-title): latest wins, COALESCE keeps earlier ones
-        apply_titles(session_id, events)
+        # The response scan: the final reply of the turn that just ended, else the latest one
+        # stored now.
+        final = result.new_finals.get(stop_pid) if stop_pid else None
+        if final is None and result.new_finals:
+            final = list(result.new_finals.values())[-1]
+        if final is not None:
+            _scan_final_reply(final[1], final[0], session_id, cwd)
 
-        pairs = extract_prompt_response_pairs(events)
-
-        # Filter out hook/system output (e.g., "● Ran X hooks", "⎿")
-        def is_hook_output(text: str) -> bool:
-            """Check if text looks like hook system output."""
-            if not text:
-                return False
-            text_stripped = text.strip()
-            # Hook output patterns
-            if text_stripped.startswith("● Ran") and "hooks" in text_stripped:
-                return True
-            if text_stripped.startswith("⎿"):
-                return True
-            return False
-
-        # Filter out hook output from pairs
-        filtered_pairs = []
-        for pair in pairs:
-            prompt_text = pair.get("prompt", "")
-            if not is_hook_output(prompt_text):
-                filtered_pairs.append(pair)
-
-        logger.debug(f"Filtered {len(pairs) - len(filtered_pairs)} hook output pairs from {len(pairs)} total")
-
-        # Tool calls Claude made in turns that are not prompts (a background agent or task
-        # reporting back): stored under the session's prompt at that time
-        # (src/core/prompt_match.py). Such a turn has no prompt/response pair of its own, so this
-        # also runs when there is no pair.
-        non_prompt_groups = non_prompt_tool_groups(events)
-
-        def _store_non_prompt_tools() -> int:
-            if not non_prompt_groups:
-                return 0
-            try:
-                return write_non_prompt_tools(get_db_connection().cursor(), DatabaseWriter(), session_id,
-                                                non_prompt_groups, skip_tool_names={MCP_OBS_TOOL})
-            except Exception as _ne:
-                logger.warning(f"Could not store the tool calls of non-prompt turns: {_ne}")
-                return 0
-
-        if not filtered_pairs:
-            logger.debug("No non-hook prompt/response pairs found")
-            _stored = _store_non_prompt_tools()
-            if _stored:
-                logger.info(f"Stored {_stored} tool call(s) from turns that were not prompts")
-            window.commit()
-            return
-
-        # ── Process ALL unwritten pairs ───────────────────────────────────────────
-        # Root cause of the cascade race condition:
-        # By the time the stop hook's `uv run` process starts and reads the JSONL,
-        # the user may have already submitted the next prompt and Claude may have
-        # already completed it. So filtered_pairs[-1] (the globally-latest pair) is
-        # always prompt N+1 instead of N, causing N's response to be skipped forever.
-        #
-        # Fix: iterate ALL pairs and skip any whose message_id is already in RESPONSE.
-        # This processes every unwritten pair in one invocation, regardless of how
-        # many future pairs the JSONL already contains when the hook reads it.
-        import time
-
-        # Convert ALL pairs to DB format once (per-pair filtering happens below)
-        db_data = convert_pairs_to_db_format(pairs)
-        db_data["user_prompts"] = []  # prompts are written by UserPromptSubmit hook
-
-        conn = get_db_connection()
-        cursor = conn.cursor()
-        writer = DatabaseWriter()
-
-        total_counts = {"responses": 0, "tools": 0, "thinking": 0, "io_tokens": 0, "tool_tokens": 0}
-        last_processed_pair = None
-        last_effective_prompt_id = None
-
-        for current_pair in filtered_pairs:
-            pair_message_id = current_pair.get("message_id")
-            if not pair_message_id:
-                continue
-
-            # Skip pairs already in DB - prevents duplicates and the N+1 cascade
-            cursor.execute(
-                "SELECT 1 FROM RESPONSE WHERE message_id = ? LIMIT 1", (pair_message_id,)
-            )
-            if cursor.fetchone():
-                continue
-
-            jsonl_prompt_id = current_pair["prompt_id"]
-            prompt_text = _fix_text(current_pair.get("prompt", ""))
-            logger.info(
-                f"Processing unwritten pair: prompt_id={jsonl_prompt_id}, "
-                f"msg={pair_message_id}, prompt=\"{prompt_text[:50]}\""
-            )
-
-            # ── DB matching: find or create USER_PROMPT record ─────────────────
-            # The row already bound to this transcript prompt, else a text match among
-            # the session's unanswered rows not bound to any transcript prompt yet
-            # (src/core/prompt_match.py).
-            db_prompt_id = find_db_prompt(cursor, session_id, jsonl_prompt_id, prompt_text)
-            prompt_created = False
-            if db_prompt_id:
-                logger.info(f"Found DB prompt_id: {db_prompt_id} (JSONL: {jsonl_prompt_id})")
-
-            # Pass 3: create new record
-            if not db_prompt_id:
-                logger.warning(f"No DB match, creating new record for: \"{prompt_text[:50]}\"")
-                prompt_rec = current_pair.get("prompt_rec", {})
-                new_prompt_id = jsonl_prompt_id
-                max_retries = 10
-                retry_delay = 0.3
-
-                for attempt in range(max_retries):
-                    try:
-                        conn3 = get_db_connection()
-                        conn3.cursor().execute("""
-                            INSERT INTO USER_PROMPT (
-                                prompt_id, session_id, uuid, parent_uuid, prompt, timestamp,
-                                entrypoint, client_version, git_branch, mode,
-                                jsonl_prompt_id
-                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                        """, (
-                            new_prompt_id, session_id,
-                            prompt_rec.get("uuid", str(uuid.uuid4())),
-                            prompt_rec.get("parentUuid"),
-                            prompt_text,
-                            to_ist(prompt_rec.get("timestamp")),
-                            prompt_rec.get("entrypoint"),
-                            prompt_rec.get("version"),
-                            resolve_git_branch(prompt_rec.get("cwd"), prompt_rec.get("gitBranch")),
-                            prompt_rec.get("permissionMode"),
-                            new_prompt_id,
-                        ))
-                        conn3.commit()
-                        break
-                    except Exception as e:
-                        if "database is locked" in str(e) and attempt < max_retries - 1:
-                            if attempt == 0:
-                                logger.warning(f"Database locked on prompt insert, retrying (up to {max_retries} attempts)")
-                            time.sleep(retry_delay)
-                            continue
-                        else:
-                            logger.error(f"Failed to insert prompt after {attempt + 1} attempts: {e}")
-                            break
-
-                db_prompt_id = new_prompt_id
-                prompt_created = True
-                logger.info(f"Created new prompt record: {db_prompt_id}")
-
-            # Store jsonl_prompt_id and metadata on the matched record
-            if not prompt_created:
-                try:
-                    prompt_rec = current_pair.get("prompt_rec", {})
-                    cursor.execute(
-                        """UPDATE USER_PROMPT
-                           -- Fills an empty binding only: a row bound to another
-                           -- transcript prompt is never re-bound.
-                           SET jsonl_prompt_id = COALESCE(jsonl_prompt_id, ?),
-                               timestamp = ?,
-                               parent_uuid = COALESCE(parent_uuid, ?),
-                               entrypoint = ?,
-                               client_version = ?,
-                               -- COALESCE, not an overwrite: the UserPromptSubmit
-                               -- hook already stamped the branch at prompt time.
-                               -- This sync can run minutes later, by which point
-                               -- the working tree may sit on a different branch,
-                               -- so the prompt-time value always wins and this
-                               -- only fills a genuine gap.
-                               git_branch = COALESCE(git_branch, ?),
-                               mode = ?
-                           WHERE prompt_id = ?""",
-                        (
-                            jsonl_prompt_id,
-                            to_ist(prompt_rec.get("timestamp")),
-                            prompt_rec.get("parentUuid"),
-                            prompt_rec.get("entrypoint"),
-                            prompt_rec.get("version"),
-                            resolve_git_branch(prompt_rec.get("cwd"), prompt_rec.get("gitBranch")),
-                            prompt_rec.get("permissionMode"),
-                            db_prompt_id,
-                        ),
-                    )
-                    conn.commit()
-                    logger.info(f"Stored jsonl_prompt_id={jsonl_prompt_id} for prompt_id={db_prompt_id}")
-                except Exception as e:
-                    logger.warning(f"Could not store jsonl_prompt_id: {e}")
-
-            effective_prompt_id = db_prompt_id
-            last_processed_pair = current_pair
-            last_effective_prompt_id = effective_prompt_id
-
-            # ── Write response/tool/token data for this pair ───────────────────
-            pair_counts = {"responses": 0, "tools": 0, "thinking": 0, "io_tokens": 0, "tool_tokens": 0}
-
-            for response in db_data.get("responses", []):
-                if response["prompt_id"] == jsonl_prompt_id:
-                    if writer.write_response({**response, "prompt_id": effective_prompt_id}):
-                        pair_counts["responses"] += 1
-                        total_counts["responses"] += 1
-
-            for tool in db_data.get("tools", []):
-                if tool["prompt_id"] == jsonl_prompt_id:
-                    if writer.write_tool({**tool, "prompt_id": effective_prompt_id}):
-                        if tool.get("tool_name") != MCP_OBS_TOOL:
-                            pair_counts["tools"] += 1
-                            total_counts["tools"] += 1
-
-            for thinking in db_data.get("thinking", []):
-                if thinking["prompt_id"] == jsonl_prompt_id:
-                    if writer.write_thinking({**thinking, "prompt_id": effective_prompt_id}):
-                        pair_counts["thinking"] += 1
-                        total_counts["thinking"] += 1
-
-            for io_tokens in db_data.get("io_tokens", []):
-                if io_tokens["prompt_id"] == jsonl_prompt_id:
-                    if writer.write_io_tokens({**io_tokens, "prompt_id": effective_prompt_id}):
-                        pair_counts["io_tokens"] += 1
-                        total_counts["io_tokens"] += 1
-
-            for tool_tokens in db_data.get("tool_tokens", []):
-                tool_id = tool_tokens["tool_id"]
-                for tool in db_data.get("tools", []):
-                    if tool["tool_id"] == tool_id and tool["prompt_id"] == jsonl_prompt_id:
-                        if writer.write_tool_tokens(tool_tokens):
-                            pair_counts["tool_tokens"] += 1
-                            total_counts["tool_tokens"] += 1
-                        break
-
-            logger.info(f"Pair {jsonl_prompt_id[:8]} stored: {pair_counts}")
-
-            # A reply that should have been stored but is not: read this prompt
-            # again next time, as the full read did.
-            if any(r["prompt_id"] == jsonl_prompt_id for r in db_data.get("responses", [])):
-                cursor.execute("SELECT 1 FROM RESPONSE WHERE message_id = ? LIMIT 1", (pair_message_id,))
-                if not cursor.fetchone():
-                    window.hold(jsonl_prompt_id)
-
-            # ── Save MCP record_observation calls to HOOK_OBSERVATION ─────────
-            logger.debug("Observation capture handled by MCP tool (record_observation)")
-            try:
-                for tool in db_data.get("tools", []):
-                    if tool["prompt_id"] != jsonl_prompt_id:
-                        continue
-                    if tool.get("tool_name") != MCP_OBS_TOOL:
-                        continue
-                    raw_input = tool.get("input_json", "{}")
-                    try:
-                        obs_data = _json.loads(raw_input) if isinstance(raw_input, str) else raw_input
-                    except Exception:
-                        obs_data = {}
-                    # Salvage before the title check: an __unparsedToolInput
-                    # payload has no title until it is unwrapped, and would
-                    # otherwise be discarded whole.
-                    obs_data, _ = salvage_obs_args(obs_data)
-                    if not obs_data.get("title"):
-                        continue
-                    if was_rejected(tool):
-                        logger.info(
-                            "OBS_REJECTED stop hook skipped a draft the MCP server refused: "
-                            f"{str(obs_data.get('title', ''))[:60]!r}"
-                        )
-                        continue
-                    obs_id = save_observation(
-                        session_id=session_id,
-                        prompt_id=effective_prompt_id,
-                        obs_data=obs_data,
-                    )
-                    if obs_id:
-                        logger.info(f"Saved MCP observation: {obs_data.get('title', 'Untitled')}")
-                    else:
-                        logger.warning(f"Failed to save MCP observation: {obs_data.get('title', 'Unknown')}")
-            except Exception as obs_error:
-                logger.warning(f"MCP observation save failed: {obs_error}")
-
-        _stored = _store_non_prompt_tools()
-        if _stored:
-            total_counts["tools"] += _stored
-            logger.info(f"Stored {_stored} tool call(s) from turns that were not prompts")
-
-        logger.info(f"Stop hook totals: {total_counts}")
-
-        # Everything read is stored (or held): save where the next run starts.
-        window.commit()
-
-        # ── Response security scan (on last processed pair) ──────────────────────
-        # Runs after all DB writes. Response is never blocked - findings are
-        # logged to SECURITY_SCAN_EVENT with masked text and surfaced as a
-        # UI notice via systemMessage.
+        # Hook-only data that waited for the database (src/common/outbox.py).
         try:
-            if last_processed_pair is not None:
-                from src.security.config import load_security_config
-                from src.security.scanner import scan_text
-                from src.security.masker import mask_text as _mask_response
-                from src.security.db_writer import write_finding
+            from src.common import outbox
+            outbox.drain()
+        except Exception as _ob_err:
+            logger.warning(f"Outbox drain error (non-fatal): {_ob_err}")
 
-                _sec_cfg = load_security_config(cwd=cwd, workspace_root=os.environ.get("CLAUDE_PROJECT_DIR"))
-                if _sec_cfg.enabled and _sec_cfg.scope == "both":
-                    _response_text = last_processed_pair.get("response", "")
-                    if _response_text:
-                        _sec_result = scan_text(_response_text, _sec_cfg.response_config)
-                        if _sec_result.findings:
-                            _masked_response = _mask_response(_response_text, _sec_result.findings)
-                            # The response's own prompt: the same id its RESPONSE
-                            # row was just written with.
-                            write_finding(
-                                session_id=session_id,
-                                scan_target="response",
-                                result=_sec_result,
-                                blocked=False,
-                                masked_text=_masked_response,
-                                platform="claude_code",
-                                prompt_id=last_effective_prompt_id,
-                                config=_sec_cfg,
-                                session_root=os.environ.get("CLAUDE_PROJECT_DIR") or cwd,
-                            )
-                            _rms = _sec_result.scan_ms
-                            _rms_str = f"{_rms:.2f}" if _rms < 1 else f"{int(_rms)}"
-                            logger.info(
-                                f"Response scan: {len(_sec_result.findings)} finding(s) logged"
-                                f" [{_sec_result.scan_strategy}, {_rms_str}ms]"
-                            )
-                            _summary = ", ".join(f"{f.category} - {f.type}" for f in _sec_result.findings[:3])
-                            if len(_sec_result.findings) > 3:
-                                _summary += f" +{len(_sec_result.findings) - 3} more"
-                            print(_json.dumps({
-                                "systemMessage": (
-                                    f"⚠️ Security: {len(_sec_result.findings)} sensitive item(s) detected"
-                                    f" in Claude's response ({_summary})."
-                                    f" Event logged to telemetry."
-                                    f" To suppress known-safe or test values, manage your allowlist at"
-                                    f" http://localhost:4723/security"
-                                )
-                            }))
-        except Exception as _sec_err:
-            logger.warning(f"Response security scan error (non-fatal): {_sec_err}")
-
-        # ── Drain the guardrails audit spool ─────────────────────────────────
-        # After the tool writes above: the drain resolves user_decision from
-        # each asked-about call's TOOL row. Draining in hooks keeps SQLite off
-        # the guardrails hot path.
+        # Drain the guardrails audit spool after the tool writes above: the drain resolves
+        # user_decision from each asked-about call's TOOL row.
         try:
             from src.guardrails.db_writer import drain as _drain_guardrails
             _drained = _drain_guardrails()
@@ -591,7 +301,6 @@ def stop() -> None:
         except Exception as _gr_err:
             logger.warning(f"Guardrails audit drain error (non-fatal): {_gr_err}")
 
-        # Close database connection
         from src.db.manager import close_db
         close_db()
         logger.debug("Database connection closed")
@@ -610,6 +319,14 @@ def session_end() -> None:
     # The handler drains too, but returns early when the hook has no session
     # id; this catches that case. A no-op when it already drained.
     _drain_guardrails_spool()
+
+
+def capture_sweep() -> None:
+    """The capture sweep's detached process (src/integrations/claude/capture_sweep.py)."""
+    setup_logging(log_to_file=True, log_to_console=False, log_dir=get_claude_logs_dir())
+    from src.integrations.claude.capture_sweep import run_sweep
+    counts = run_sweep()
+    logger.info(f"Capture sweep: {counts}")
 
 
 def main():
@@ -640,6 +357,7 @@ def main():
         "user_prompt": user_prompt,
         "stop": stop,
         "session_end": session_end,
+        "capture_sweep": capture_sweep,
     }
 
     handler = handlers.get(command)

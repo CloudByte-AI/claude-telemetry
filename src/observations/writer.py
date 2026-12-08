@@ -131,7 +131,8 @@ def _to_list(value: Any) -> list:
 def save_observation(
     session_id: str,
     prompt_id: str,
-    obs_data: Dict[str, Any]
+    obs_data: Dict[str, Any],
+    conn=None,
 ) -> Optional[str]:
     """
     Save an observation to the database.
@@ -140,6 +141,8 @@ def save_observation(
         session_id: Session identifier
         prompt_id: Prompt identifier
         obs_data: Parsed observation dict from obs block
+        conn: The database to write to; the plugin's own database when None. A caller that
+            writes everything else to a given database passes it here too.
 
     Returns:
         Observation ID if saved successfully, None otherwise
@@ -183,7 +186,7 @@ def save_observation(
         import hashlib
         content_hash = hashlib.sha256(content_str.encode()).hexdigest()[:16]
 
-        conn = get_db_connection()
+        conn = conn or get_db_connection()
         cursor = conn.cursor()
 
         # Dedup guard - skip if an observation with the same content already

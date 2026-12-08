@@ -1,37 +1,21 @@
 """
-Finding the USER_PROMPT row of a transcript prompt, and storing the tool calls of turns that
-are not prompts (a background agent or task reporting back).
+Lookups the transcript ingest (src/integrations/claude/transcript_ingest.py) uses to find a
+USER_PROMPT row when Claude Code's prompt id is not enough:
 
-Both the Stop hook (main.stop) and the missed-pair recovery (core.recovery) turn a transcript
-prompt into its USER_PROMPT row before writing the turn's response, tools and tokens. They use
-find_db_prompt():
-
-  1. the session's row already bound to this transcript prompt (jsonl_prompt_id). The
-     UserPromptSubmit hook stores Claude Code's prompt id there when the hook receives it
-     (2.1.196+), and an earlier Stop stores it after a text match;
-  2. else a normalised exact text match, then a substring match (both sides longer than 20
-     characters, so "ok" or "yes" never match a longer prompt), among the session's rows with no
-     response yet AND no transcript prompt id yet. A row bound to another transcript prompt is
-     never taken: that was how one prompt got two rows, or a turn landed on another prompt's row.
-
-When neither finds a row the caller creates one, as before.
-
-Some turns are not prompts the user typed: Claude Code itself adds them, with their own
-promptId, and Claude may call tools while handling them. Seen so far:
-  - a task notification: a "user" record starting with <task-notification> (a background agent
-    or task finishing);
-  - a meta record (isMeta): newer Claude Code versions deliver a background agent's result as
-    "Another Claude session sent a message: <agent-message ...>", sometimes after a
-    system-reminder in the same turn.
-The tool calls of such a turn belong to the prompt whose work it continues, taken as the
-session's latest stored prompt at or before the turn. write_non_prompt_tools() stores those calls
-(tool, tool tokens, thinking) under that prompt, only the ones not stored yet, so a re-run
-changes nothing.
+  find_db_prompt()  the session's row bound to a transcript prompt id, else, for a client
+                    that sends no prompt id to UserPromptSubmit (before 2.1.196), a
+                    normalised exact text match, then a substring match (both sides longer
+                    than 20 characters, so "ok" or "yes" never match a longer prompt), among
+                    the session's rows with no response yet AND no transcript prompt id yet.
+                    A row bound to another transcript prompt is never taken.
+  prompt_at()       the session's latest prompt at or before a time: where the work of a turn
+                    Claude Code started itself goes when such turns get no row of their own
+                    (message_kinds.SYSTEM_TURN_ROWS off) and no launching call is known.
 """
 
 import re
 from datetime import datetime
-from typing import Any, Dict, List, Optional
+from typing import Any, Optional
 
 from src.common.time_utils import to_ist
 from src.common.logging import get_logger
@@ -104,43 +88,3 @@ def prompt_at(cursor, session_id: str, at: Any) -> Optional[tuple]:
         if best is None or t >= best[1]:
             best = (pid, t, ts)
     return (best[0], best[2]) if best else None
-
-
-def write_non_prompt_tools(cursor, writer, session_id: str, groups: List[Dict[str, Any]],
-                             skip_tool_names: Optional[set] = None) -> int:
-    """Store the tool calls of non-prompt turns under the session's prompt at that time.
-    `groups`: non_prompt_tool_groups(). Only calls not in TOOL yet are written. Returns how many."""
-    written = 0
-    for group in groups:
-        tools = group.get("tools") or []
-        if not tools:
-            continue
-        ids = [t["tool_id"] for t in tools]
-        placeholders = ",".join("?" * len(ids))
-        cursor.execute(f"SELECT tool_id FROM TOOL WHERE tool_id IN ({placeholders})", ids)
-        stored = {r[0] for r in cursor.fetchall()}
-        new_tools = [t for t in tools if t["tool_id"] not in stored]
-        if not new_tools:
-            continue
-        found = prompt_at(cursor, session_id, group.get("timestamp"))
-        if not found:
-            logger.info(f"non-prompt turn {group.get('prompt_id')}: no earlier prompt in the session, "
-                        f"{len(new_tools)} tool call(s) not stored")
-            continue
-        prompt_id, prompt_ts = found
-        by_tool_tokens = {tt["tool_id"]: tt for tt in group.get("tool_tokens") or []}
-        by_thinking = {th["thinking_id"]: th for th in group.get("thinking") or []}
-        for tool in new_tools:
-            # A tool row carries its prompt's timestamp, like every other tool row.
-            if writer.write_tool({**tool, "prompt_id": prompt_id, "timestamp": prompt_ts}):
-                if not skip_tool_names or tool.get("tool_name") not in skip_tool_names:
-                    written += 1
-                tt = by_tool_tokens.get(tool["tool_id"])
-                if tt:
-                    writer.write_tool_tokens(tt)
-                th = by_thinking.get(f"{tool['tool_id']}_thinking")
-                if th:
-                    writer.write_thinking({**th, "prompt_id": prompt_id, "timestamp": prompt_ts})
-        logger.info(f"non-prompt turn {group.get('prompt_id')}: {len(new_tools)} tool call(s) stored "
-                    f"under prompt {prompt_id}")
-    return written

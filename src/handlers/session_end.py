@@ -63,6 +63,13 @@ def handle_session_end():
         hook_data = read_stdin_data()
         logger.info(f"Hook data received: {hook_data}")
 
+        # The payload's envelope and its field fingerprint (src/common/hook_payload_log.py).
+        try:
+            from src.common.hook_payload_log import record as record_hook_payload
+            record_hook_payload("SessionEnd", hook_data)
+        except Exception as e:
+            logger.debug(f"Hook payload not kept: {e}")
+
         # Extract session data
         session_id = hook_data.get("session_id") or os.environ.get("CLAUDE_SESSION_ID")
 
@@ -96,9 +103,11 @@ def handle_session_end():
             _row = _conn.cursor().execute(
                 "SELECT cwd FROM SESSION WHERE session_id = ? LIMIT 1", (session_id,)
             ).fetchone()
-            if _row and _row[0]:
+            _cwd = (_row[0] if _row else None) or hook_data.get("cwd")
+            if _cwd or hook_data.get("transcript_path"):
                 from src.core.recovery import process_missed_pairs
-                _counts = process_missed_pairs(session_id, _row[0])
+                _counts = process_missed_pairs(session_id, _cwd,
+                                               transcript_path=hook_data.get("transcript_path"))
                 _total = _counts.get("pass1", 0) + _counts.get("pass2", 0)
                 if _total > 0:
                     logger.info(
@@ -106,6 +115,27 @@ def handle_session_end():
                     )
         except Exception as _re:
             logger.warning(f"SessionEnd missed-pair recovery failed: {_re}")
+
+        # -- The session's end ------------------------------------------------
+        # After the final read: a session where something happened has its row by now; one
+        # where nothing happened has none, and gets none.
+        try:
+            from src.common.time_utils import get_now_ist_iso
+            from src.db.manager import get_db_connection
+            _conn = get_db_connection()
+            _reason = hook_data.get("reason") if isinstance(hook_data.get("reason"), str) else None
+            _conn.execute("UPDATE SESSION SET ended_at = ?, end_reason = ? WHERE session_id = ?",
+                          (get_now_ist_iso(), _reason or "other", session_id))
+            _conn.commit()
+        except Exception as _end_err:
+            logger.warning(f"Could not record the session end: {_end_err}")
+
+        # Hook-only data that waited for the database (src/common/outbox.py).
+        try:
+            from src.common import outbox
+            outbox.drain()
+        except Exception as _ob_err:
+            logger.warning(f"Outbox drain error (non-fatal): {_ob_err}")
 
         # ── Drain the guardrails audit spool ─────────────────────────────────
         # A tool rejected on the session's last turn has no later Stop or

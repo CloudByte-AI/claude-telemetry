@@ -133,6 +133,7 @@ class EventProcessor:
         event_timestamp: Optional[str] = None,
         cwd: Optional[str] = None,
         transcript_prompt_id: Optional[str] = None,
+        facts: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """
         Process a user prompt event.
@@ -147,6 +148,9 @@ class EventProcessor:
             cwd: Optional current working directory
             transcript_prompt_id: The transcript's promptId for this turn, when the hook
                 provides it (stored as jsonl_prompt_id)
+            facts: What the hook knows at prompt time, stored with the row so its first
+                upload is complete: mode, client_version, entrypoint, input_kind,
+                command_name, link_method (None values are skipped)
 
         Returns:
             Dict with processed data
@@ -175,6 +179,7 @@ class EventProcessor:
             "git_branch": resolve_git_branch(cwd),
             "jsonl_prompt_id": transcript_prompt_id,
         }
+        prompt_data.update({k: v for k, v in (facts or {}).items() if v is not None})
 
         success = self.db_writer.write_user_prompt(prompt_data)
 
@@ -217,8 +222,9 @@ def process_user_prompt(
     event_timestamp: Optional[str] = None,
     cwd: Optional[str] = None,
     transcript_prompt_id: Optional[str] = None,
+    facts: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Process user prompt event."""
     processor = EventProcessor()
     return processor.process_user_prompt(prompt, session_id, prompt_id, parent_uuid, event_uuid, event_timestamp, cwd,
-                                         transcript_prompt_id)
+                                         transcript_prompt_id, facts)

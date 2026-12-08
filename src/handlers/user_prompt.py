@@ -39,94 +39,30 @@ _initialized_sessions = set()
 # Session helpers
 # ---------------------------------------------------------------------------
 
-def ensure_session_initialized(session_id: str, cwd: str) -> bool:
+def ensure_session_initialized(session_id: str, cwd: str, transcript_path: str = None) -> bool:
     """
-    Ensure the session and project exist in the database.
-    Only does the check once per session (tracked in-memory).
-
-    This handles the case where the plugin is started in an already-running
-    session (so SessionStart hook was never called).
-
-    Args:
-        session_id: Session UUID
-        cwd: Current working directory
+    Ensure the session and project exist in the database: the session's row is created
+    at its first prompt (SessionStart stores nothing). Checked once per session in this
+    process. transcript_path: the hook payload's absolute path, stored on the session (an
+    existing row with only a relative path gains it).
 
     Returns:
-        bool: True if session exists or was created successfully
+        bool: True if the session exists or was created
     """
     global _initialized_sessions
 
-    # Skip if already checked for this session
     if session_id in _initialized_sessions:
         return True
 
     from src.db.manager import get_db_connection
-    from src.integrations.claude.extractor import extract_project_info
+    from src.db.capture_writers import ensure_session
     from src.common.time_utils import get_now_ist_iso
 
     try:
         conn = get_db_connection()
-        cursor = conn.cursor()
-
-        # Check if session exists
-        cursor.execute(
-            "SELECT 1 FROM SESSION WHERE session_id = ? LIMIT 1",
-            (session_id,),
-        )
-        if cursor.fetchone() is not None:
-            _initialized_sessions.add(session_id)
-            logger.debug(f"Session {session_id} already initialized")
-            return True
-
-        # Session doesn't exist - create project and session
-        logger.info(
-            f"Session {session_id} not found, initializing project and session records"
-        )
-
-        # Extract project info from cwd
-        project_info = extract_project_info(cwd if cwd else "")
-        project_id = project_info["project_id"]
-
-        # Ensure project exists
-        cursor.execute(
-            "SELECT 1 FROM PROJECT WHERE project_id = ? LIMIT 1",
-            (project_id,),
-        )
-        if cursor.fetchone() is None:
-            cursor.execute(
-                """
-                INSERT INTO PROJECT (project_id, name, path, created_at)
-                VALUES (?, ?, ?, ?)
-                """,
-                (
-                    project_id,
-                    project_info["name"],
-                    project_info["path"],
-                    project_info["created_at"],
-                ),
-            )
-            logger.info(f"Created project: {project_id}")
-
-        # Create session
-        cursor.execute(
-            """
-            INSERT INTO SESSION
-            (session_id, project_id, cwd, transcript_path, created_at, client)
-            VALUES (?, ?, ?, ?, ?, ?)
-            """,
-            (
-                session_id,
-                project_id,
-                cwd,
-                f"{project_info['name']}/{session_id}.jsonl",
-                get_now_ist_iso(),
-                "claude_code",
-            ),
-        )
-
+        if ensure_session(conn.cursor(), session_id, cwd, transcript_path, get_now_ist_iso()):
+            logger.info(f"Created session: {session_id}")
         conn.commit()
-        logger.info(f"Created session: {session_id}")
-
         _initialized_sessions.add(session_id)
         return True
 
@@ -259,13 +195,99 @@ def read_stdin_data() -> dict:
         dict: Parsed hook data, or {} on error
     """
     try:
-        data = sys.stdin.read().strip()
+        raw = sys.stdin.buffer.read() if hasattr(sys.stdin, "buffer") else sys.stdin.read()
+        data = (raw.decode("utf-8-sig") if isinstance(raw, bytes) else raw).strip()
         if data:
-            return json.loads(data)
-    except json.JSONDecodeError as e:
+            parsed = json.loads(data)
+            return parsed if isinstance(parsed, dict) else {}
+    except (ValueError, UnicodeDecodeError) as e:
         logger.error(f"Error parsing stdin JSON: {e}")
 
     return {}
+
+
+def _raw_prompt(hook_data: dict) -> str:
+    """The prompt exactly as the hook sent it (wrappers and tags kept, for classifying)."""
+    if isinstance(hook_data.get("prompt"), str):
+        return hook_data["prompt"]
+    if isinstance(hook_data.get("content"), str):
+        return hook_data["content"]
+    message = hook_data.get("message", {})
+    content = message.get("content", []) if isinstance(message, dict) else []
+    if isinstance(content, list):
+        return "\n\n".join(item.get("text", "") for item in content
+                           if isinstance(item, dict) and item.get("type") == "text")
+    return ""
+
+
+def _prompt_time_facts(hook_data: dict, kind, turn_prompt_id) -> dict:
+    """What the hook knows when the prompt is sent, stored with the row so its first upload is
+    complete: the permission mode, the client version (hook environment AI_AGENT), the
+    entrypoint (CLAUDE_CODE_ENTRYPOINT, else the transcript's latest record), the input kind."""
+    from src.integrations.claude.message_kinds import client_version_from_env
+    facts = {
+        "mode": hook_data.get("permission_mode"),
+        "client_version": client_version_from_env(os.environ),
+        "entrypoint": os.environ.get("CLAUDE_CODE_ENTRYPOINT"),
+        "input_kind": kind.kind,
+        "command_name": kind.command_name,
+        "link_method": "hook_prompt_id" if turn_prompt_id else None,
+    }
+    if not (facts["entrypoint"] and facts["client_version"]) and hook_data.get("transcript_path"):
+        try:
+            from src.integrations.claude.transcript_window import tail_fields
+            tail = tail_fields(hook_data["transcript_path"])
+            facts["entrypoint"] = facts["entrypoint"] or tail.get("entrypoint")
+            facts["client_version"] = facts["client_version"] or tail.get("version")
+        except Exception as e:
+            logger.debug(f"Transcript tail unavailable: {e}")
+    return facts
+
+
+def _running_turn_row(session_id: str, turn_prompt_id) -> "str | None":
+    """The prompt row of the turn this prompt id already belongs to, if it has one: the hook
+    fired again for a message sent while that turn runs."""
+    if not (session_id and turn_prompt_id):
+        return None
+    try:
+        from src.db.manager import get_db_connection
+        from src.db.capture_writers import find_prompt_row
+        return find_prompt_row(get_db_connection().cursor(), session_id, turn_prompt_id)
+    except Exception as e:
+        logger.debug(f"Running-turn lookup failed: {e}")
+        return None
+
+
+def _store_turn_input(session_id: str, turn_prompt_id: str, row: str, kind, text: str) -> None:
+    """A message sent while a turn runs: an input of that turn (TURN_INPUT), never a prompt.
+    The transcript later records the same message; both compute the same id."""
+    from src.common.time_utils import get_now_ist_iso
+    from src.db.capture_writers import upsert_turn_input
+    from src.db.manager import get_db_connection
+    from src.integrations.claude import message_kinds as kinds
+    from src.integrations.claude.transcript_parser import text_hash, turn_input_id
+    input_kind = kinds.MID_TURN_MESSAGE if kind.kind in kinds.HUMAN_OPENER_KINDS else kind.kind
+    conn = get_db_connection()
+    upsert_turn_input(conn.cursor(), {
+        "input_id": turn_input_id(session_id, turn_prompt_id, input_kind, text), "session_id": session_id,
+        "prompt_id": row, "jsonl_prompt_id": turn_prompt_id, "input_kind": input_kind, "text": text,
+        "text_hash": text_hash(text), "source": "hook", "timestamp": get_now_ist_iso()})
+    conn.commit()
+
+
+def _store_session_event(session_id: str, turn_prompt_id, kind) -> None:
+    """A built-in command or shell-mode input: a session event, never a prompt row."""
+    import hashlib
+    from src.common.time_utils import get_now_ist_iso
+    from src.db.capture_writers import insert_session_event
+    from src.db.manager import get_db_connection
+    now = get_now_ist_iso()
+    event_id = "hook:" + hashlib.sha256(f"{session_id}|{turn_prompt_id}|{kind.kind}|{now}".encode()).hexdigest()[:24]
+    conn = get_db_connection()
+    insert_session_event(conn.cursor(), {"event_id": event_id, "session_id": session_id, "event_type": kind.kind,
+                                         "name": kind.command_name, "jsonl_prompt_id": turn_prompt_id,
+                                         "timestamp": now})
+    conn.commit()
 
 
 # ---------------------------------------------------------------------------
@@ -320,6 +342,10 @@ def handle_user_prompt():
         # ── Read hook data ───────────────────────────────────────────────────
         hook_data = read_stdin_data()
 
+        # The payload's envelope (content hashed, never stored) and its field fingerprint.
+        from src.common.hook_payload_log import record as record_hook_payload
+        record_hook_payload("UserPromptSubmit", hook_data)
+
         logger.info(f"hook_data keys: {list(hook_data.keys())}")
         for key, value in hook_data.items():
             if key != "prompt":
@@ -368,7 +394,8 @@ def handle_user_prompt():
             try:
                 from src.core.recovery import process_missed_pairs
                 # Incremental: reads only what earlier prompt-time runs did not finish.
-                _counts = process_missed_pairs(session_id, cwd, incremental=True)
+                _counts = process_missed_pairs(session_id, cwd, incremental=True,
+                                               transcript_path=hook_data.get("transcript_path"))
                 _total = _counts.get("pass1", 0) + _counts.get("pass2", 0)
                 if _total > 0:
                     logger.info(
@@ -376,6 +403,13 @@ def handle_user_prompt():
                     )
             except Exception as _re:
                 logger.warning(f"UserPromptSubmit missed-pair recovery failed: {_re}")
+
+        # Hook-only data that waited for the database (src/common/outbox.py).
+        try:
+            from src.common import outbox
+            outbox.drain()
+        except Exception as _ob_err:
+            logger.warning(f"Outbox drain error (non-fatal): {_ob_err}")
 
         # ── Drain the guardrails audit spool ─────────────────────────────────
         # After recovery: a rejected tool call interrupts the turn so Stop never
@@ -386,10 +420,16 @@ def handle_user_prompt():
         except Exception as _gr_err:
             logger.warning(f"Guardrails audit drain error (non-fatal): {_gr_err}")
 
-        # ── Extract clean prompt text (filter system messages) ───────────────
-        prompt_text = fix_text(extract_user_text_from_hook_data(hook_data))
+        # -- What kind of input this is (src/integrations/claude/message_kinds.py) --
+        # A typed prompt, a command, shell-mode input, or a turn Claude Code started
+        # itself (a background report, a peer message, a scheduled wake-up). The
+        # transcript confirms or corrects the kind later.
+        from src.integrations.claude import message_kinds as kinds
+        kind = kinds.classify_hook_prompt(_raw_prompt(hook_data))
+        is_system_turn = kind.kind in kinds.SYSTEM_OPENER_KINDS
+        prompt_text = fix_text(kind.text)
 
-        if not prompt_text:
+        if not prompt_text and kind.kind != kinds.SHELL_INPUT:
             logger.warning("No prompt content provided (after filtering system messages)")
             print(json.dumps({"status": "error", "message": "No prompt content"}))
             return
@@ -399,7 +439,7 @@ def handle_user_prompt():
         # security-block path returns early and used to skip bootstrap, so
         # write_finding() hit a SESSION FK error and the audit row was lost.
         if session_id and cwd:
-            ensure_session_initialized(session_id, cwd)
+            ensure_session_initialized(session_id, cwd, hook_data.get("transcript_path"))
 
         # ── Security scan - runs before USER_PROMPT write ────────────────────
         # If scanning is enabled and a finding is detected, the prompt is
@@ -425,7 +465,8 @@ def handle_user_prompt():
             # The session's folder picks the workspace security profiles; the
             # payload cwd follows `cd`, CLAUDE_PROJECT_DIR does not.
             _sec_cfg = load_security_config(cwd=cwd, workspace_root=os.environ.get("CLAUDE_PROJECT_DIR"))
-            if _sec_cfg.enabled and prompt_text:
+            # Text a person sent; a turn Claude Code started itself carries its own output.
+            if _sec_cfg.enabled and prompt_text and not is_system_turn:
                 _sec_result = scan_text(prompt_text, _sec_cfg.prompt_config)
                 if _sec_result.findings:
                     _masked = mask_text(prompt_text, _sec_result.findings)
@@ -509,7 +550,7 @@ def handle_user_prompt():
         # Before the prompt is stored: a blocked prompt never ran. Fails open.
         try:
             from src.handlers.model_access import check_prompt as check_prompt_model
-            _model_block = check_prompt_model(hook_data, prompt_id=turn_prompt_id)
+            _model_block = None if is_system_turn else check_prompt_model(hook_data, prompt_id=turn_prompt_id)
         except Exception as _model_err:
             logger.warning(f"Model access check error (non-fatal, prompt proceeding): {_model_err}")
             _model_block = None
@@ -519,12 +560,44 @@ def handle_user_prompt():
             _model_block.notify()
             return
 
+        _accepted = {
+            "status": "success",
+            "prompt_id": None,
+            "hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": OBS_REMINDER},
+        }
+        if _guardrails_warning:
+            _accepted["systemMessage"] = f"Guardrails: {_guardrails_warning}"
+
+        # -- A message sent while a turn runs ---------------------------------
+        # Claude Code fires this hook again with the running turn's prompt id: the
+        # message joins that turn (TURN_INPUT), it is never a second prompt.
+        _running_row = _running_turn_row(session_id, turn_prompt_id)
+        if _running_row:
+            _store_turn_input(session_id, turn_prompt_id, _running_row, kind, prompt_text)
+            logger.info(f"Mid-turn {kind.kind} stored as an input of the running turn {turn_prompt_id}")
+            print(json.dumps(_accepted))
+            return
+
+        # -- Built-in commands and shell-mode input never run a model turn -----
+        if kind.kind in (kinds.LOCAL_COMMAND, kinds.SHELL_INPUT):
+            if session_id:
+                _store_session_event(session_id, turn_prompt_id, kind)
+            print(json.dumps(_accepted))
+            return
+
+        # -- A turn Claude Code started itself --------------------------------
+        # Its own row, marked with its kind (message_kinds.SYSTEM_TURN_ROWS); with
+        # the switch off it gets no row, as in 0.1.51.
+        if is_system_turn and not kinds.SYSTEM_TURN_ROWS:
+            print(json.dumps(_accepted))
+            return
+
         # ── Defer prompts with emojis / special characters ───────────────────
-        # Hook text and JSONL canonical text can differ when non-ASCII chars are
-        # present (different unicode normalisation, ftfy transforms, etc.).
-        # Skip the DB insert here; the stop hook reads directly from JSONL and
-        # will insert the prompt once with the correct promptId.
-        if _has_special_chars(prompt_text):
+        # Only for a client that sends no prompt id (before 2.1.196): its row is
+        # matched to the transcript by text, and non-ASCII text can differ between
+        # the two (unicode normalisation, ftfy). With a prompt id the row is bound
+        # by id, so the text no longer matters and the prompt is stored now.
+        if _has_special_chars(prompt_text) and not turn_prompt_id:
             logger.info(
                 f"Prompt contains non-ASCII/emoji characters - deferring DB insert to stop hook "
                 f"(length={len(prompt_text)}, preview={prompt_text[:50]!r})"
@@ -567,9 +640,10 @@ def handle_user_prompt():
             event_timestamp=event_timestamp,
             cwd=cwd,
             transcript_prompt_id=turn_prompt_id,
+            facts=_prompt_time_facts(hook_data, kind, turn_prompt_id),
         )
 
-        logger.info(f"Prompt stored: {result.get('prompt_id')}")
+        logger.info(f"Prompt stored: {result.get('prompt_id')} ({kind.kind})")
 
         # ── Inject OBS reminder into Claude's context ────────────────────────
         logger.info("=" * 60)

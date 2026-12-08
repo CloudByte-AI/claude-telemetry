@@ -1,9 +1,12 @@
 """
 SessionStart Handler
 
-Called when a new Claude Code session starts.
-Creates PROJECT and SESSION records in the database.
-Also injects the OBS instruction into Claude's context.
+Called when a Claude Code session starts (new, resumed, cleared or compacted).
+Stores nothing about the session itself: its PROJECT and SESSION rows are created at its
+first activity (the first prompt or stored turn), so a session where nothing happens leaves
+no row. Prepares the environment (packages, signed Python, dashboard, guardrails), injects
+the OBS instruction into Claude's context, and starts the capture sweep for what earlier
+sessions left behind.
 """
 
 import json
@@ -17,7 +20,6 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 from src.common.logging import get_logger, setup_logging
 from src.common.obs_instructions import CLAUDE_OBS_INSTRUCTION
 from src.common.paths import get_claude_logs_dir
-from src.core.event_processor import process_session_start
 
 
 logger = get_logger(__name__)
@@ -139,6 +141,13 @@ def handle_session_start():
         # Read hook data from stdin
         hook_data = read_stdin_data()
 
+        # The payload's envelope and its field fingerprint (src/common/hook_payload_log.py).
+        try:
+            from src.common.hook_payload_log import record as record_hook_payload
+            record_hook_payload("SessionStart", hook_data)
+        except Exception as e:
+            logger.debug(f"Hook payload not kept: {e}")
+
         # Extract session info
         session_id = hook_data.get("session_id") or os.environ.get("CLAUDE_SESSION_ID")
         pid = hook_data.get("pid") or os.environ.get("CLAUDE_PID")
@@ -180,6 +189,19 @@ def handle_session_start():
                 notify_needs_python("claude")
         except Exception as e:
             logger.debug(f"Signed Python check failed (non-fatal): {e}")
+
+        # The MCP server needs uv 0.5.26 or newer to start; say so (once a day) when the
+        # installed uv is older. The hooks themselves keep working.
+        uv_warning = None
+        try:
+            from src.common import uv_minimum_version
+            too_old = uv_minimum_version.too_old_version_due()
+            if too_old:
+                uv_warning = uv_minimum_version.message(too_old, "Claude Code")
+                uv_minimum_version.notify(too_old)
+                logger.warning(f"uv {uv_minimum_version.version_text(too_old)} is too old for the MCP server")
+        except Exception as e:
+            logger.debug(f"uv version check failed (non-fatal): {e}")
 
         # Remembered guardrail approvals left by sessions that never ended
         # cleanly (a closed terminal, a crash: no SessionEnd) are swept here,
@@ -250,12 +272,18 @@ def handle_session_start():
             session_id_file.write_text(session_id)
             logger.debug(f"Stored session_id to: {session_id_file}")
 
-        # Process session start
-        result = process_session_start(
-            session_id=session_id,
-            pid=int(pid) if pid and pid.isdigit() else None,
-            cwd=cwd,
-        )
+        # The session's row is created at its first activity (the first prompt or stored
+        # turn), not here: a session where nothing happens leaves no row.
+        result = ({"status": "success", "session_id": session_id} if session_id
+                  else {"status": "error", "message": "No session_id"})
+
+        # Finish what earlier sessions left behind (a crash, a closed window: no Stop or
+        # SessionEnd followed), in a detached process (src/integrations/claude/capture_sweep.py).
+        try:
+            from src.integrations.claude.capture_sweep import start_in_background
+            start_in_background()
+        except Exception as e:
+            logger.debug(f"Capture sweep not started: {e}")
 
         if result.get("status") in ("success", "created"):
             logger.info(f"Session {result.get('status')}: {result.get('session_id')}")
@@ -295,6 +323,7 @@ def handle_session_start():
             user_messages = [message for message in (
                 package_warning,
                 signed_python_warning,
+                uv_warning,
                 f"Guardrails: {guardrails_warning}" if guardrails_warning else None,
                 model_warning,
             ) if message]

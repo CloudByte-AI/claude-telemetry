@@ -7,22 +7,25 @@ the session grew (11 s of reading per 342 MB, twice per turn). Each now reads fr
 the first line of the last prompt it had not seen before. Positions are kept in
 TRANSCRIPT_READ_STATE (src/db/schema.py), one row per transcript and reader. Each
 reader keeps its own position: whichever runs first, each one still sees every
-line, so it does exactly what its full read did. (A shared position let Stop move
-past history the recovery pass had never read: interrupted turns, and replies Stop
-does not store because a subagent's text won the pairing.)
+line, so it does exactly what its full read did.
 
 Why a prompt line and not the end of the file:
   - a prompt's reply, tools, interrupt markers and title all lie at or after its
     own prompt line;
   - a turn still running at the last read must be read again whole.
 
-Subagent files (the Stop reader). The pairing in prompt_response.py lets a
-subagent's text compete for its parent prompt's reply (the latest text wins,
-across all subagent files). So the reader reads:
+Subagent files (the Stop reader). An agent's work belongs to the turn of its
+records, which may lie before the main file's read position. So the reader reads:
   - every subagent file whose size changed since its last read;
   - every other subagent file holding records of a prompt being read.
 It then moves the start back to the line of every prompt those files refer to,
 and repeats until nothing changes.
+
+With include_workflow_agents it also reads the agents of workflows
+(subagents/workflows/<workflow id>/agent-*.jsonl). Every subagent record is tagged
+with `_agent_id` (from its file name) and, for a workflow agent, `_workflow_id`; each
+loaded agent's agent-<id>.meta.json and its workflow's journal.jsonl (phase, label,
+finished) are collected in the window's agent_meta.
 
 When it reads from the start (today's behaviour):
   - the file shrank, or its first bytes or the bytes before the saved position
@@ -41,11 +44,12 @@ import hashlib
 import io
 import json
 import os
+import re
 import time
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from src.common.logging import get_logger
-from src.integrations.claude.prompt_response import get_text_content
+from src.integrations.claude.message_kinds import record_text
 
 logger = get_logger(__name__)
 
@@ -55,15 +59,14 @@ _STATE_KEEP_DAYS = 35     # rows not updated for this long are deleted
 
 
 def prompt_key(record: Dict[str, Any]) -> Optional[str]:
-    """The id extract_prompt_response_pairs() (step 1) gives a real user prompt, else None."""
+    """The prompt id of a user record that starts a typed prompt (a read position), else None."""
     if record.get("type") != "user" or record.get("isMeta"):
         return None
     pid = record.get("promptId") or record.get("uuid")
     if not pid:
         return None
-    message = record.get("message")
-    text = get_text_content(message.get("content") if isinstance(message, dict) else None)
-    if not text or text.lstrip().startswith("<task-notification>"):
+    text = record_text(record).strip()
+    if not text or text.startswith("<task-notification>"):
         return None
     return pid
 
@@ -128,7 +131,8 @@ class TranscriptWindow:
     def __init__(self, path, key: str, reader: str, events: List[Dict[str, Any]], *, start: int,
                  end: int, old_offset: int, new_offset: int, prompts: Dict[str, int],
                  subagents: Optional[Dict[str, Any]], had_state: bool, reset: Optional[str],
-                 sub_read: int, sub_total: int, moved_back: bool):
+                 sub_read: int, sub_total: int, moved_back: bool,
+                 agent_meta: Optional[Dict[str, Dict[str, Any]]] = None):
         self.path = path
         self.key = key
         self.reader = reader
@@ -144,6 +148,8 @@ class TranscriptWindow:
         self.sub_read = sub_read
         self.sub_total = sub_total
         self.moved_back = moved_back
+        # {agent id: its agent-<id>.meta.json}, for the subagent files this read loaded
+        self.agent_meta: Dict[str, Dict[str, Any]] = agent_meta or {}
         self._held: Set[str] = set()
 
     def hold(self, prompt_id: Optional[str]) -> None:
@@ -211,11 +217,14 @@ class TranscriptWindow:
             return False
 
 
-def read_window(path, reader: str, conn=None) -> TranscriptWindow:
+def read_window(path, reader: str, conn=None, include_workflow_agents: bool = False) -> TranscriptWindow:
     """Read what this reader's earlier runs have not fully processed (all of it on its first run).
 
     reader is "stop" (the Stop hook; also reads the subagent files the pairing needs, see the
     module docstring) or "recovery" (the UserPromptSubmit recovery pass).
+    include_workflow_agents: also read the agents of workflows (subagents/workflows/<id>/).
+    Records of a subagent file are tagged `_agent_id` (from the file name) and, for a workflow
+    agent, `_workflow_id`; each loaded agent's meta file is in the window's agent_meta.
     Raises only what reading the main transcript raises (it was checked to exist).
     """
     if reader not in READERS:
@@ -254,10 +263,16 @@ def read_window(path, reader: str, conn=None) -> TranscriptWindow:
     new_sub_state: Optional[Dict[str, Any]] = None
     sub_read = sub_total = 0
     moved_back = False
+    agent_meta: Dict[str, Dict[str, Any]] = {}
     if reader == "stop":
         sub_dir = str(path).replace(".jsonl", "") + os.sep + "subagents"
-        files = _glob.glob(os.path.join(sub_dir, "*.jsonl")) if os.path.isdir(sub_dir) else []
+        files = subagent_files(sub_dir, include_workflow_agents)
         loaded: Dict[str, Tuple[int, List[Dict[str, Any]], Set[str]]] = {}
+
+        def name_of(fp: str) -> str:
+            # The saved-state key: the file name for an agent directly in subagents/ (as
+            # before), the path below subagents/ for a workflow agent.
+            return os.path.relpath(fp, sub_dir).replace(os.sep, "/")
 
         def load(fp: str) -> None:
             try:
@@ -267,11 +282,20 @@ def read_window(path, reader: str, conn=None) -> TranscriptWindow:
                 logger.warning(f"Failed reading subagent file {fp}: {e}")
                 parsed, n_bytes = [], 0
             recs = [r for _, r in parsed]
+            agent_id, workflow_id = agent_of_file(fp)
+            for r in recs:
+                if agent_id:
+                    r["_agent_id"] = r.get("agentId") or agent_id
+                if workflow_id:
+                    r["_workflow_id"] = workflow_id
+            meta = read_agent_meta(fp)
+            if agent_id and meta:
+                agent_meta[agent_id] = meta
             pids = {r["promptId"] for r in recs if r.get("type") == "user" and r.get("promptId")}
             loaded[fp] = (n_bytes, recs, pids)
 
         for fp in files:
-            prev = sub_state.get(os.path.basename(fp))
+            prev = sub_state.get(name_of(fp))
             try:
                 fsize = os.path.getsize(fp)
             except OSError:
@@ -284,7 +308,7 @@ def read_window(path, reader: str, conn=None) -> TranscriptWindow:
             for fp in files:
                 if fp in loaded:
                     continue
-                prev = sub_state.get(os.path.basename(fp))
+                prev = sub_state.get(name_of(fp))
                 if isinstance(prev, dict) and set(prev.get("pids") or ()) & window_pids:
                     load(fp)
                     grew = True
@@ -304,12 +328,17 @@ def read_window(path, reader: str, conn=None) -> TranscriptWindow:
                 moved_back = grew = True
             if not grew:
                 break
+        for workflow_dir in {os.path.dirname(fp) for fp in loaded if agent_of_file(fp)[1]}:
+            for agent_id, facts in read_workflow_journal(workflow_dir).items():
+                merged = agent_meta.setdefault(agent_id, {})
+                for key, value in facts.items():
+                    merged.setdefault(key, value)
         sub_events = [r for fp in files if fp in loaded for r in loaded[fp][1]]
         sub_read, sub_total = len(loaded), len(files)
-        names = {os.path.basename(fp) for fp in files}
+        names = {name_of(fp) for fp in files}
         new_sub_state = {n: v for n, v in sub_state.items() if n in names}
         for fp, (n_bytes, _, pids) in loaded.items():
-            new_sub_state[os.path.basename(fp)] = {"size": n_bytes, "pids": sorted(pids)}
+            new_sub_state[name_of(fp)] = {"size": n_bytes, "pids": sorted(pids)}
 
     # The next read starts at the last prompt this read saw for the first time.
     new_offset = old_offset
@@ -321,7 +350,96 @@ def read_window(path, reader: str, conn=None) -> TranscriptWindow:
     return TranscriptWindow(
         path, key, reader, [r for _, r in lines] + sub_events, start=start, end=end,
         old_offset=old_offset, new_offset=new_offset, prompts=prompts, subagents=new_sub_state,
-        had_state=had_state, reset=reset, sub_read=sub_read, sub_total=sub_total, moved_back=moved_back)
+        had_state=had_state, reset=reset, sub_read=sub_read, sub_total=sub_total, moved_back=moved_back,
+        agent_meta=agent_meta)
+
+
+_AGENT_FILE = re.compile(r"^agent-(?P<id>.+)\.jsonl$")
+_WORKFLOW_DIR = re.compile(r"(?:^|[\\/])workflows[\\/](?P<id>[^\\/]+)[\\/]")
+
+
+def subagent_files(sub_dir: str, include_workflow_agents: bool = False) -> List[str]:
+    """The subagent transcripts of a session: the agents directly in its subagents folder and,
+    when asked, workflow agents in subagents/workflows/<workflow id>/. Workflow journals
+    (journal.jsonl) are not agent transcripts and are never returned."""
+    if not os.path.isdir(sub_dir):
+        return []
+    found = set(_glob.glob(os.path.join(sub_dir, "*.jsonl")))
+    if include_workflow_agents:
+        found.update(_glob.glob(os.path.join(sub_dir, "**", "*.jsonl"), recursive=True))
+    return sorted(fp for fp in found if os.path.basename(fp) != "journal.jsonl")
+
+
+def agent_of_file(fp: str) -> Tuple[Optional[str], Optional[str]]:
+    """(agent id, workflow id) from a subagent file path (either separator); None where the
+    path has none."""
+    m = _AGENT_FILE.match(fp.replace("\\", "/").rsplit("/", 1)[-1])
+    w = _WORKFLOW_DIR.search(fp)
+    return (m.group("id") if m else None), (w.group("id") if w else None)
+
+
+def read_agent_meta(fp: str) -> Dict[str, Any]:
+    """The agent-<id>.meta.json next to a subagent transcript, or {} (missing or unreadable)."""
+    meta_path = fp[: -len(".jsonl")] + ".meta.json"
+    try:
+        with open(meta_path, "rb") as f:
+            data = json.loads(f.read().decode("utf-8-sig"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def read_workflow_journal(workflow_dir: str) -> Dict[str, Dict[str, Any]]:
+    """{agent id: facts} from a workflow's journal.jsonl: `workflowPhase` and `workflowLabel`
+    from its `started` record, `finished` when it has a `result` record. The result itself is
+    not kept. {} when the journal is missing; unreadable lines are skipped."""
+    facts: Dict[str, Dict[str, Any]] = {}
+    try:
+        with open(os.path.join(workflow_dir, "journal.jsonl"), "rb") as f:
+            records, _ = _parse(f, 0)
+    except OSError:
+        return facts
+    for _, rec in records:
+        agent_id = rec.get("agentId")
+        if not agent_id:
+            continue
+        entry = facts.setdefault(str(agent_id), {})
+        if rec.get("type") == "started":
+            if rec.get("phase"):
+                entry["workflowPhase"] = rec["phase"]
+            if rec.get("label"):
+                entry["workflowLabel"] = rec["label"]
+        elif rec.get("type") == "result":
+            entry["finished"] = True
+    return facts
+
+
+def tail_fields(path, keys=("entrypoint", "version"), max_bytes: int = 65536) -> Dict[str, Any]:
+    """The latest value of each key among the last max_bytes of a transcript (newest record
+    first). Cheap enough for UserPromptSubmit; {} when the file is missing or unreadable."""
+    found: Dict[str, Any] = {}
+    try:
+        with open(path, "rb") as f:
+            size = os.fstat(f.fileno()).st_size
+            f.seek(max(0, size - max_bytes))
+            tail = f.read()
+    except OSError:
+        return found
+    for raw in reversed(tail.split(b"\n")):
+        if not raw.strip():
+            continue
+        try:
+            rec = json.loads(raw.decode("utf-8", "ignore"))
+        except ValueError:
+            continue    # the cut first line, or a line still being written
+        if not isinstance(rec, dict):
+            continue
+        for key in keys:
+            if key not in found and rec.get(key):
+                found[key] = rec[key]
+        if len(found) == len(keys):
+            break
+    return found
 
 
 def apply_titles(session_id: str, events: List[Dict[str, Any]], conn=None) -> None:

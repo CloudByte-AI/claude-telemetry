@@ -8,8 +8,8 @@ Claude calls this tool as routine background telemetry after every response
 where it used tools or made meaningful changes. The tool simply acknowledges
 receipt - observations are visible in the JSONL transcript for inspection.
 
-Start command (declared in plugin.json mcpServers):
-    uv run --directory "${CLAUDE_PLUGIN_ROOT}" python -m src.mcp.server
+Started by scripts/start_mcp.py (see its docstring for the client commands), as a
+script path: this module cannot import src.*.
 """
 import os
 import hashlib

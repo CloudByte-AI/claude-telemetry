@@ -152,6 +152,17 @@ class DatabaseManager:
             else:
                 logger.debug("Database schema already at current version")
 
+            # A database stamped v5 by an earlier development build can lack later v5 parts
+            # (the sync change log): add them once. One sqlite_master lookup per process.
+            try:
+                if (get_schema_version(self._connection) >= 5
+                        and not DatabaseSchema.table_exists(self._connection, "SYNC_CHANGE_LOG")):
+                    from src.db.schema import ensure_v5_schema
+                    ensure_v5_schema(self._connection.cursor())
+                    self._connection.commit()
+            except Exception as heal_error:
+                logger.warning(f"Could not complete the v5 schema: {heal_error}")
+
             self._schema_checked = True
 
         except Exception as e:

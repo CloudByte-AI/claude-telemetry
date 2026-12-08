@@ -4,6 +4,7 @@ Database Schema for CloudByte
 Defines all tables and indexes for the CloudByte analytics system.
 """
 
+import re
 import sqlite3
 from datetime import datetime
 from typing import Optional
@@ -366,6 +367,291 @@ CREATE TABLE IF NOT EXISTS TRANSCRIPT_READ_STATE (
 """
 
 
+# -- v5: data capture ----------------------------------------------------------
+#
+# Every message, model request, agent and turn input of a Claude Code session,
+# each keyed by Claude Code's own ids, so a row can be found again from any
+# source and is never stored twice. Purely additive: new tables, and nullable
+# columns on released tables (V5_ADDED_COLUMNS).
+#
+# No foreign keys on the new tables: a row is kept even when the row it points
+# at is late or missing (a turn written before its prompt row, an agent whose
+# launching call is in a file already deleted). Join with LEFT JOIN.
+#
+# Ids used throughout:
+#   jsonl_prompt_id  Claude Code's prompt id of the turn (USER_PROMPT.jsonl_prompt_id)
+#   prompt_id        USER_PROMPT.prompt_id of that turn, when the row exists
+#   message_id       Claude's message id; one per model request (request_id is 1:1)
+#   agent_id         the subagent's id; NULL = the main conversation
+#
+# Text columns hold the same kind of content the plugin already stores (prompt
+# and reply text). HOOK_PAYLOAD holds none.
+V5_TABLES_DDL = (
+    # Every assistant message that carries text, in order, with its role.
+    # RESPONSE keeps exactly one row per turn (the main thread's final reply).
+    """
+    CREATE TABLE IF NOT EXISTS ASSISTANT_MESSAGE (
+        message_id      TEXT PRIMARY KEY,
+        session_id      TEXT NOT NULL,
+        prompt_id       TEXT,
+        jsonl_prompt_id TEXT,
+        agent_id        TEXT,
+        seq             INTEGER,        -- order within the turn, or within the agent run
+        role            TEXT,           -- narration | final | synthetic | api_error
+        text            TEXT,
+        has_tool_use    INTEGER,        -- 1 when the same message also called tools
+        stop_reason     TEXT,
+        model           TEXT,
+        timestamp       DATETIME
+    )
+    """,
+    # One row per model request: its usage counted once, its model and effort.
+    """
+    CREATE TABLE IF NOT EXISTS MODEL_REQUEST (
+        message_id               TEXT PRIMARY KEY,
+        request_id               TEXT,
+        session_id               TEXT NOT NULL,
+        prompt_id                TEXT,
+        jsonl_prompt_id          TEXT,
+        agent_id                 TEXT,
+        query_source             TEXT,  -- e.g. repl_main_thread, sdk, agent:builtin:<type>, compact
+        model                    TEXT,  -- the model that answered
+        requested_model          TEXT,
+        effort                   TEXT,
+        stop_reason              TEXT,
+        input_tokens             INTEGER,
+        output_tokens            INTEGER,
+        cache_read_tokens        INTEGER,
+        cache_creation_tokens    INTEGER,
+        cache_creation_5m_tokens INTEGER,
+        cache_creation_1h_tokens INTEGER,
+        tool_use_count           INTEGER,
+        timestamp                DATETIME
+    )
+    """,
+    # One row per subagent.
+    """
+    CREATE TABLE IF NOT EXISTS AGENT (
+        agent_id               TEXT PRIMARY KEY,
+        session_id             TEXT NOT NULL,
+        agent_type             TEXT,
+        is_built_in            INTEGER,
+        description            TEXT,
+        parent_tool_use_id     TEXT,    -- the Agent tool call that started it (TOOL.tool_id)
+        parent_agent_id        TEXT,    -- set for a nested agent
+        spawn_depth            INTEGER,
+        launch_prompt_id       TEXT,
+        launch_jsonl_prompt_id TEXT,
+        request_shape          TEXT,    -- foreground | background
+        is_fork                INTEGER,
+        workflow_id            TEXT,
+        workflow_phase         TEXT,
+        requested_model        TEXT,
+        model                  TEXT,
+        status                 TEXT,    -- completed | running | interrupted | unknown (latest run)
+        reported_total_tokens  INTEGER, -- as the Agent tool result reports them
+        reported_duration_ms   INTEGER,
+        reported_tool_count    INTEGER,
+        started_at             DATETIME,
+        ended_at               DATETIME,
+        link_method            TEXT     -- how parent_tool_use_id was found
+    )
+    """,
+    # One row per run of an agent: the first run, and each continuation in a later turn.
+    """
+    CREATE TABLE IF NOT EXISTS AGENT_RUN (
+        agent_id              TEXT NOT NULL,
+        jsonl_prompt_id       TEXT NOT NULL,
+        session_id            TEXT NOT NULL,
+        prompt_id             TEXT,
+        run_index             INTEGER,
+        status                TEXT,
+        started_at            DATETIME,
+        ended_at              DATETIME,
+        tool_count            INTEGER,
+        request_count         INTEGER,
+        input_tokens          INTEGER,
+        output_tokens         INTEGER,
+        cache_read_tokens     INTEGER,
+        cache_creation_tokens INTEGER,
+        final_text            TEXT,
+        PRIMARY KEY (agent_id, jsonl_prompt_id)
+    )
+    """,
+    # Inputs that joined a running turn instead of starting one: a message typed while
+    # Claude worked, a background report or a peer message absorbed mid-turn.
+    """
+    CREATE TABLE IF NOT EXISTS TURN_INPUT (
+        input_id        TEXT PRIMARY KEY,
+        session_id      TEXT NOT NULL,
+        prompt_id       TEXT,
+        jsonl_prompt_id TEXT,
+        input_kind      TEXT,           -- mid_turn_message | task_notification | peer_message | coordinator
+        text            TEXT,
+        text_hash       TEXT,
+        delivery_id     TEXT,
+        source          TEXT,           -- hook | transcript | both
+        timestamp       DATETIME
+    )
+    """,
+    # Things that happen in a session but are not a turn: built-in commands, shell-mode
+    # input, compactions, API errors, hook-blocked prompts.
+    """
+    CREATE TABLE IF NOT EXISTS SESSION_EVENT (
+        event_id        TEXT PRIMARY KEY,
+        session_id      TEXT NOT NULL,
+        event_type      TEXT NOT NULL,  -- local_command | shell_input | compaction | api_error | prompt_blocked
+        name            TEXT,
+        jsonl_prompt_id TEXT,           -- the running turn, when inside one
+        details_json    TEXT,           -- small facts, never content
+        timestamp       DATETIME
+    )
+    """,
+    # Hook payloads as received, with every content field (prompt, tool input and output,
+    # assistant text) replaced by its SHA-256 and length. Kept 30 days, for re-parsing a
+    # field after a parser fix and for spotting client changes.
+    """
+    CREATE TABLE IF NOT EXISTS HOOK_PAYLOAD (
+        event_id        TEXT PRIMARY KEY,
+        source          TEXT NOT NULL,  -- claude_hook
+        event_name      TEXT NOT NULL,
+        session_id      TEXT,
+        jsonl_prompt_id TEXT,
+        client_version  TEXT,
+        envelope_json   TEXT NOT NULL,
+        received_at     TEXT NOT NULL   -- UTC ISO time
+    )
+    """,
+    # The set of field names each source sent per event, so a client update that adds or
+    # removes a field is noticed once instead of turning into silent empty columns.
+    """
+    CREATE TABLE IF NOT EXISTS CAPTURE_FINGERPRINT (
+        source         TEXT NOT NULL,   -- claude_hook | claude_transcript
+        event_name     TEXT NOT NULL,
+        signature      TEXT NOT NULL,   -- hash of the sorted field names
+        keys_json      TEXT NOT NULL,
+        client_version TEXT,
+        first_seen     TEXT NOT NULL,
+        last_seen      TEXT NOT NULL,
+        seen_count     INTEGER NOT NULL,
+        PRIMARY KEY (source, event_name, signature)
+    )
+    """,
+    # Claude Code's own cost record for the session (its transcript `cost-state`): one row per
+    # Claude Code process that wrote it, the latest values it wrote (a running total). Kept
+    # next to the plugin's own token counts as a cross-check; the plugin computes no cost.
+    """
+    CREATE TABLE IF NOT EXISTS SESSION_COST (
+        session_id                      TEXT NOT NULL,
+        process_started_at              TEXT NOT NULL,  -- when the writing process started (IST), or 'unknown'
+        total_cost_usd                  REAL,
+        has_unknown_model_cost          INTEGER,
+        wall_duration_ms                INTEGER,
+        api_duration_ms                 INTEGER,
+        api_duration_without_retries_ms INTEGER,
+        tool_duration_ms                INTEGER,
+        lines_added                     INTEGER,
+        lines_removed                   INTEGER,
+        cost_by_model_json              TEXT,   -- {model: {cost_usd, input, output, cache read and writes, web searches}}
+        updated_at                      TEXT NOT NULL,
+        PRIMARY KEY (session_id, process_started_at)
+    )
+    """,
+    # How long each of this plugin's hooks took, as Claude Code itself measured it.
+    """
+    CREATE TABLE IF NOT EXISTS HOOK_RUN (
+        run_id          TEXT PRIMARY KEY,
+        session_id      TEXT NOT NULL,
+        hook_event      TEXT,
+        hook_command    TEXT,           -- e.g. "src.main stop", never a path
+        outcome         TEXT,           -- success | error | cancelled | blocking
+        duration_ms     INTEGER,
+        timestamp       DATETIME
+    )
+    """,
+)
+
+# Nullable columns that v5 adds to released tables, as (table, name, type).
+V5_ADDED_COLUMNS = (
+    # input_kind: typed_prompt | queued_prompt | slash_command | task_notification |
+    #   peer_message | scheduled; NULL = a client or version that does not classify
+    #   (a typed prompt).
+    # outcome: completed | interrupted | api_error | unknown; outcome_source: hook |
+    #   transcript; outcome_reason: e.g. stop, permission_denied, tool_use.
+    # link_method: how the row was bound to its transcript prompt: hook_prompt_id |
+    #   transcript_prompt_id | text_match | created_from_transcript.
+    ("USER_PROMPT", "input_kind", "TEXT"),
+    ("USER_PROMPT", "command_name", "TEXT"),
+    ("USER_PROMPT", "outcome", "TEXT"),
+    ("USER_PROMPT", "outcome_source", "TEXT"),
+    ("USER_PROMPT", "outcome_reason", "TEXT"),
+    ("USER_PROMPT", "link_method", "TEXT"),
+    # agent_id: the subagent that made the call, NULL = the main conversation.
+    # status: completed | error | denied | interrupted; denial_kind: Claude Code's
+    #   toolDenialKind (user-rejected, permission-rule, automode-blocked, ...).
+    ("TOOL", "agent_id", "TEXT"),
+    ("TOOL", "status", "TEXT"),
+    ("TOOL", "denial_kind", "TEXT"),
+    # The model request the tool call belongs to. The usage of a request is on the
+    # TOOL_TOKENS row of its first call only (0 on the others), so sums count it once.
+    ("TOOL_TOKENS", "message_id", "TEXT"),
+)
+
+V5_INDEXES = (
+    "CREATE INDEX IF NOT EXISTS idx_tool_agent ON TOOL(agent_id)",
+    "CREATE INDEX IF NOT EXISTS idx_asst_msg_prompt ON ASSISTANT_MESSAGE(jsonl_prompt_id)",
+    "CREATE INDEX IF NOT EXISTS idx_asst_msg_session ON ASSISTANT_MESSAGE(session_id)",
+    "CREATE INDEX IF NOT EXISTS idx_model_request_prompt ON MODEL_REQUEST(jsonl_prompt_id)",
+    "CREATE INDEX IF NOT EXISTS idx_model_request_session ON MODEL_REQUEST(session_id)",
+    "CREATE INDEX IF NOT EXISTS idx_model_request_row ON MODEL_REQUEST(prompt_id)",
+    "CREATE INDEX IF NOT EXISTS idx_agent_session ON AGENT(session_id)",
+    "CREATE INDEX IF NOT EXISTS idx_agent_run_prompt ON AGENT_RUN(jsonl_prompt_id)",
+    "CREATE INDEX IF NOT EXISTS idx_turn_input_prompt ON TURN_INPUT(jsonl_prompt_id)",
+    "CREATE INDEX IF NOT EXISTS idx_session_event_session ON SESSION_EVENT(session_id)",
+    "CREATE INDEX IF NOT EXISTS idx_hook_payload_received ON HOOK_PAYLOAD(received_at)",
+    "CREATE INDEX IF NOT EXISTS idx_hook_payload_session ON HOOK_PAYLOAD(session_id)",
+    "CREATE INDEX IF NOT EXISTS idx_hook_run_session ON HOOK_RUN(session_id)",
+)
+
+# The table each DDL creates, in the same order (read from the DDL, so the two cannot drift).
+V5_TABLE_NAMES = tuple(
+    re.search(r"CREATE TABLE IF NOT EXISTS (\w+)", ddl).group(1) for ddl in V5_TABLES_DDL)
+
+
+def ensure_v5_schema(cursor: sqlite3.Cursor, changes: list | None = None) -> None:
+    """
+    Create the v5 tables, columns and indexes that are missing. Idempotent: one
+    sqlite_master read and one PRAGMA per touched table when nothing is missing.
+    Part of migrate_schema(), which logs every change it makes. The caller commits.
+    """
+    cursor.execute("SELECT name FROM sqlite_master WHERE type='table'")
+    existing = {row[0] for row in cursor.fetchall()}
+    for ddl, name in zip(V5_TABLES_DDL, V5_TABLE_NAMES):
+        if name not in existing:
+            cursor.execute(ddl)
+            logger.info(f"Migration: created {name} table")
+            if changes is not None:
+                changes.append({"table": name, "action": "create_table", "status": "applied"})
+    by_table: dict = {}
+    for table, name, sql_type in V5_ADDED_COLUMNS:
+        by_table.setdefault(table, []).append((name, sql_type))
+    for table, columns in by_table.items():
+        if table in existing:
+            add_missing_columns(cursor, table, columns, changes)
+    for statement in V5_INDEXES:
+        try:
+            cursor.execute(statement)
+        except sqlite3.OperationalError as e:   # a table an old copy has not created yet
+            logger.debug(f"v5 index skipped: {e}")
+    # The sync change log and its triggers (src/db/sync_change_log.py), after every table
+    # above exists, so a table created here gets its triggers at once.
+    from src.db.sync_change_log import ensure_sync_change_log
+    try:
+        ensure_sync_change_log(cursor)
+    except sqlite3.OperationalError as e:
+        logger.warning(f"Sync change log not set up (the next run retries): {e}")
+
+
 # Schema version tracked via SQLite's built-in PRAGMA user_version (an
 # integer stored in the DB file header - no extra table needed). Bump this
 # whenever a new block is added to migrate_schema() below; that's the only
@@ -373,7 +659,7 @@ CREATE TABLE IF NOT EXISTS TRANSCRIPT_READ_STATE (
 # DatabaseManager.ensure_schema_initialized() is the single choke point
 # that compares this against the stored value on every process's first
 # connection and re-runs migrate_schema() only when behind.
-CURRENT_SCHEMA_VERSION = 4
+CURRENT_SCHEMA_VERSION = 5
 
 
 def get_schema_version(conn: sqlite3.Connection) -> int:
@@ -605,6 +891,9 @@ def migrate_schema(conn: sqlite3.Connection) -> list:
         logger.info("Migration: created TRANSCRIPT_READ_STATE table")
         changes.append({"table": "TRANSCRIPT_READ_STATE", "action": "create_table", "status": "applied"})
 
+    # -- v5: data capture (tables, columns, indexes) --------------------------
+    ensure_v5_schema(cursor, changes)
+
     conn.commit()
     return changes
 
@@ -775,6 +1064,8 @@ class DatabaseSchema:
         TABLE_HOOK_OBSERVATION,
         TABLE_SECURITY_SCAN_EVENT,
         TABLE_TOOL_GUARDRAIL_EVENT,
+        *V5_TABLE_NAMES,
+        "SYNC_CHANGE_LOG",
     ]
 
     @classmethod

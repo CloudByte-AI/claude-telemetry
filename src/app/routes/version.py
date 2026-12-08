@@ -1,8 +1,8 @@
 """
 Version check and update route for CloudByte.
 
-Checks local plugin cache for newer versions and kills
-old processes so Claude Code picks up the new version.
+Checks the local plugin cache for a newer version and stops the dashboard, so the
+next session starts the new one.
 """
 
 import json
@@ -16,8 +16,6 @@ from src.common.logging import get_logger
 from src.workers.kill_worker import (
     kill_worker_by_pid,
     kill_worker_by_port,
-    kill_all_claude_telemetry_processes,
-    kill_uv_process,
 )
 
 logger = get_logger(__name__)
@@ -120,20 +118,25 @@ def version_status():
 
 @router.post("/apply")
 def apply_update():
-    """Kill all plugin processes so Claude Code uses new cached version."""
+    """
+    Stop this dashboard, so the next session starts the newest cached version of it.
+
+    Only the dashboard is stopped (its PID file, then the process on its port). Other
+    sessions' MCP servers, hooks and package installs keep running: each session already
+    runs the plugin version it started with, and stopping every uv or plugin process would
+    break those sessions without moving them to the new version.
+    """
     try:
         results = {
             "kill_pid":       kill_worker_by_pid(),
             "kill_port":      kill_worker_by_port(),
-            "kill_processes": kill_all_claude_telemetry_processes(),
-            "kill_uv":        kill_uv_process(),
         }
 
         logger.info(f"Apply update completed: {results}")
 
         return JSONResponse({
             "success": True,
-            "message": "All processes killed. Open a new Claude Code session to use the new version.",
+            "message": "Dashboard stopped. Open a new Claude Code session to use the new version.",
             "results": results,
         })
 
