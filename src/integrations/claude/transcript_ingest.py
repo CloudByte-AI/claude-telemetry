@@ -15,9 +15,10 @@ Linking rules (every one by Claude Code's own ids):
   2. A turn whose prompt id another session already owns is copied history (resume,
      fork): nothing of it is written again.
   3. Tool calls, messages, thinking and agent runs belong to the prompt row of their own
-     turn (their records' prompt id), never to "the latest prompt". One with no row to
-     belong to is not written (counted in IngestResult.unlinked_tools) rather than linked
-     to a guess.
+     turn (their records' prompt id; a tool call: the turn of the request that made it, so
+     per prompt the legacy token tables sum to MODEL_REQUEST), never to "the latest
+     prompt". One with no row to belong to is not written (counted in
+     IngestResult.unlinked_tools) rather than linked to a guess.
   4. RESPONSE holds exactly one row per prompt: the main conversation's final reply.
      Every message with text is in ASSISTANT_MESSAGE with its role.
   5. Usage is counted once per model request (MODEL_REQUEST). On the legacy tables a

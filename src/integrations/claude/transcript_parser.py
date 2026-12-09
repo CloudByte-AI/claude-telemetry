@@ -9,10 +9,17 @@ Linking rules (all exact ids; the order of records is only a fallback):
   - a user record's `promptId` names its turn (prompt, tool results, interrupt markers);
   - an assistant record has no promptId: its turn is the first record up its
     `parentUuid` chain that has one, else the turn current at that point of the file;
+  - an agent's assistant record: Claude Code stamps an agent's records with the turn that
+    is current when each is written, and a background agent goes on working while new
+    turns start, so its chain can name the turn before the one it was made in. Its turn is
+    the latest turn first stamped (on any record of the read) at or before its own time,
+    never one before its chain's turn;
   - an assistant message is its `message.id`; its records are merged, its usage is the
     last record's (every record of a split response carries the same final usage since
     2.1.306; earlier versions put partial usage on early records);
-  - a tool call is its `tool_use_id`; its result is the tool_result with that id;
+  - a tool call is its `tool_use_id`; its result is the tool_result with that id; it
+    belongs to the turn of the request that made it (its result's stamp only when that
+    request has no turn), so a request's usage and its calls always share one turn;
   - an agent is its `agentId`; a run of it is the turn (promptId) its records carry;
   - an agent's parent call is the Agent tool result naming it, else its meta file's
     `toolUseId`, else its workflow.
@@ -21,6 +28,7 @@ Tolerant by design: unknown record types and fields are ignored (their names are
 for drift detection), and a missing field degrades one value, never the read.
 """
 
+import bisect
 import hashlib
 import re
 from typing import Any, Dict, Iterable, List, Optional, Tuple
@@ -115,6 +123,7 @@ class _Builder:
         self.api_requests: Dict[str, Dict[str, Any]] = {}
         self.tool_results: Dict[str, Dict[str, Any]] = {}
         self.context_pid: Dict[int, Optional[str]] = {}     # record order -> turn current there
+        self.first_stamped: Dict[str, str] = {}             # prompt id -> earliest record time carrying it
         self.local_command_records: List[Dict[str, Any]] = []
         self.workflow_launches: Dict[str, ToolCall] = {}   # workflow run id -> its launching call
         self.saw_system_local_command = False
@@ -169,6 +178,10 @@ class _Builder:
                 self.by_uuid[uid] = rec
             if rec.get("type") == "api-request" and rec.get("id"):
                 self.api_requests[rec["id"]] = rec
+            stamped, when = rec.get("promptId"), rec.get("timestamp")
+            if stamped and isinstance(when, str) and when and (
+                    stamped not in self.first_stamped or when < self.first_stamped[stamped]):
+                self.first_stamped[stamped] = when
 
         main_pid: Optional[str] = None
         agent_pid: Dict[str, Optional[str]] = {}
@@ -471,7 +484,24 @@ class _Builder:
             delivery_id=delivery_id, timestamp=ts)
 
     # -- pass 2: links that need everything read -----------------------------------------
+    def place_agent_requests(self) -> None:
+        """Move an agent's request to the turn that was current when it was made, when the
+        session had moved on past its chain's turn (see the module docstring). Only ever
+        moves a request later; main-conversation requests keep their chain's turn."""
+        starts = sorted((when, pid) for pid, when in self.first_stamped.items())
+        if len(starts) < 2:
+            return
+        times = [when for when, _ in starts]
+        for msg in self.model.messages.values():
+            if msg.agent_id is None or not msg.jsonl_prompt_id or not msg.timestamp:
+                continue
+            own = self.first_stamped.get(msg.jsonl_prompt_id)
+            at = bisect.bisect_right(times, msg.timestamp) - 1
+            if own is not None and at >= 0 and starts[at][0] > own:
+                msg.jsonl_prompt_id = starts[at][1]
+
     def link(self) -> None:
+        self.place_agent_requests()
         for msg in sorted(self.model.messages.values(), key=lambda m: m.order):
             req = self.api_requests.get(msg.request_ref or "")
             if req:
@@ -501,7 +531,7 @@ class _Builder:
             if msg is not None:
                 tool.model = msg.model
             result = self.tool_results.get(tool.tool_use_id)
-            tool.jsonl_prompt_id = (result or {}).get("pid") or (msg.jsonl_prompt_id if msg else None)
+            tool.jsonl_prompt_id = (msg.jsonl_prompt_id if msg else None) or (result or {}).get("pid")
             if result is not None:
                 tool.has_result = True
                 tool.ended_at = result["timestamp"]
