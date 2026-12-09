@@ -173,6 +173,16 @@ def _read_hook_payload() -> dict:
         return {}
 
 
+def _prompt_row_of(session_id: str, jsonl_prompt_id: str):
+    """The session's USER_PROMPT row of a Claude prompt id, or None. Never raises."""
+    try:
+        from src.db.capture_writers import find_prompt_row
+        from src.db.manager import get_db_connection
+        return find_prompt_row(get_db_connection().cursor(), session_id, jsonl_prompt_id)
+    except Exception:
+        return None
+
+
 def _scan_final_reply(text: str, prompt_row: str, session_id: str, cwd: str) -> None:
     """Scan Claude's final reply for sensitive values. Never blocks: findings are logged to
     SECURITY_SCAN_EVENT with masked text and shown as a notice."""
@@ -248,7 +258,7 @@ def stop() -> None:
             logger.warning(f"Migration check failed in stop(): {_me}")
 
         hook_data = _read_hook_payload()
-        from src.common.hook_payload_log import record as record_hook_payload
+        from src.integrations.claude.hook_payloads import record as record_hook_payload
         record_hook_payload("Stop", hook_data)
         session_id = hook_data.get("session_id") or os.environ.get("CLAUDE_SESSION_ID")
         if not session_id:
@@ -276,11 +286,17 @@ def stop() -> None:
         if stop_pid:
             mark_turn_outcome(session_id, stop_pid, "completed")
 
-        # The response scan: the final reply of the turn that just ended, else the latest one
+        # The response scan: the reply of the turn that just ended. With Claude Code's prompt
+        # id that is the hook's own last_assistant_message, whether or not the transcript has
+        # caught up; never another turn's reply. Without it (before 2.1.196), the latest reply
         # stored now.
-        final = result.new_finals.get(stop_pid) if stop_pid else None
-        if final is None and result.new_finals:
-            final = list(result.new_finals.values())[-1]
+        if stop_pid:
+            final = result.new_finals.get(stop_pid)
+            if isinstance(hint, str) and hint.strip():
+                row = final[0] if final else _prompt_row_of(session_id, stop_pid)
+                final = (row, hint)
+        else:
+            final = list(result.new_finals.values())[-1] if result.new_finals else None
         if final is not None:
             _scan_final_reply(final[1], final[0], session_id, cwd)
 
@@ -307,6 +323,82 @@ def stop() -> None:
 
     except Exception as e:
         logger.error(f"Stop handling failed: {e}", exc_info=True)
+
+
+def _turn_ended_without_stop(event_name: str, outcome: str, reason_field: str) -> None:
+    """
+    A turn ended and Stop will not fire for it (the user interrupted it, or an API error ended
+    it). Stores what the transcript holds of the turn now, then sets its outcome from the hook
+    (`outcome`, with the payload's `reason_field` as the reason), by Claude Code's prompt id:
+    the transcript may not show the end yet. Registered async, in its own hooks file. Never
+    raises.
+    """
+    setup_logging(log_to_file=True, log_to_console=False, log_dir=get_claude_logs_dir())
+    try:
+        from src.integrations.claude.hook_payloads import record as record_hook_payload
+        from src.integrations.claude.transcript_ingest import (
+            ingest_transcript, mark_turn_outcome, resolve_transcript_path)
+        hook_data = _read_hook_payload()
+        record_hook_payload(event_name, hook_data)
+        session_id = hook_data.get("session_id")
+        if not session_id:
+            return
+        cwd = hook_data.get("cwd") or os.getcwd()
+        jsonl_path = resolve_transcript_path(session_id, hook_data.get("transcript_path"), cwd)
+        if jsonl_path is not None:
+            result = ingest_transcript(jsonl_path, session_id, "stop", cwd=cwd)
+            logger.info(f"{event_name}: transcript {result.read}; stored {result.summary()}")
+        pid = hook_data.get("prompt_id")
+        reason = hook_data.get(reason_field)
+        if isinstance(pid, str) and pid:
+            marked = mark_turn_outcome(session_id, pid, outcome, reason if isinstance(reason, str) else None)
+            logger.info(f"{event_name}: turn {pid} {outcome} ({reason}){'' if marked else ', no row yet'}")
+        try:
+            from src.common import outbox
+            outbox.drain()
+        except Exception as _ob_err:
+            logger.warning(f"Outbox drain error (non-fatal): {_ob_err}")
+        _drain_guardrails_spool()
+        from src.db.manager import close_db
+        close_db()
+    except Exception as e:
+        logger.error(f"{event_name} handling failed: {e}", exc_info=True)
+
+
+def interrupt() -> None:
+    """Interrupt hook: the user stopped the turn (no Stop follows)."""
+    _turn_ended_without_stop("Interrupt", "interrupted", "reason")
+
+
+def stop_failure() -> None:
+    """StopFailure hook: an API error ended the turn (no Stop follows)."""
+    _turn_ended_without_stop("StopFailure", "api_error", "error")
+
+
+def subagent_stop() -> None:
+    """
+    SubagentStop hook: an agent finished its work for a turn. Queues the run's end and the
+    agent's final message (src/common/agent_facts.py) and drains the outbox, which writes it
+    once the run is stored (usually at the parent turn's Stop). Registered async, in its own
+    hooks file: the hook never keeps an agent running. Never raises.
+    """
+    setup_logging(log_to_file=True, log_to_console=False, log_dir=get_claude_logs_dir())
+    try:
+        from src.integrations.claude.hook_payloads import record as record_hook_payload
+        from src.common.agent_facts import put_agent_stop
+        hook_data = _read_hook_payload()
+        record_hook_payload("SubagentStop", hook_data)
+        queued = put_agent_stop(hook_data.get("session_id"), hook_data.get("agent_id"), hook_data.get("prompt_id"),
+                                hook_data.get("last_assistant_message"), hook_data.get("agent_transcript_path"),
+                                get_now_ist_iso())
+        logger.info(f"SubagentStop: agent {hook_data.get('agent_id')} turn {hook_data.get('prompt_id')}"
+                    f"{'' if queued else ' (not queued: no agent or turn id)'}")
+        from src.common import outbox
+        outbox.drain()
+        from src.db.manager import close_db
+        close_db()
+    except Exception as e:
+        logger.error(f"SubagentStop handling failed: {e}", exc_info=True)
 
 
 def session_end() -> None:
@@ -356,6 +448,9 @@ def main():
         "session_start": session_start,
         "user_prompt": user_prompt,
         "stop": stop,
+        "interrupt": interrupt,
+        "stop_failure": stop_failure,
+        "subagent_stop": subagent_stop,
         "session_end": session_end,
         "capture_sweep": capture_sweep,
     }

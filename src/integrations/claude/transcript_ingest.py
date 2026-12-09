@@ -6,10 +6,12 @@ the Stop hook, the Interrupt hook, the recovery pass at the next prompt and Sess
 
 Linking rules (every one by Claude Code's own ids):
   1. A turn is bound to the session's USER_PROMPT row that carries its prompt id
-     (stored by UserPromptSubmit). A client without hook prompt ids gets a text match
-     among the session's unbound rows. Otherwise a row is created from the transcript
-     (prompt_id = Claude's prompt id, as before), for a human turn, and for a turn Claude
-     Code started itself when message_kinds.SYSTEM_TURN_ROWS is on.
+     (stored by UserPromptSubmit). A turn a hook blocked gets no row. A client without hook
+     prompt ids gets a text match among the session's unbound rows (a client with them:
+     only the exact text an older plugin copy stored at the same moment). Otherwise a row is
+     created from the transcript, with the prompt_id every writer derives for the turn
+     (src/common/prompt_identity.py), for a human turn, and for a turn Claude Code started
+     itself when message_kinds.SYSTEM_TURN_ROWS is on.
   2. A turn whose prompt id another session already owns is copied history (resume,
      fork): nothing of it is written again.
   3. Tool calls, messages, thinking and agent runs belong to the prompt row of their own
@@ -126,8 +128,12 @@ class _Ingest:
                 self.rows[pid] = None
                 self.result.history_turns += 1
                 return
+            if turn.blocked:
+                # A hook blocked it: it never ran and never gets a row, by text or otherwise.
+                self.rows[pid] = None
+                return
             if turn.kind in kinds.HUMAN_OPENER_KINDS:
-                row = self.text_match(pid, turn.text)
+                row = self.text_match(pid, turn)
                 link = "text_match" if row else None
             if row is None and self.may_create(turn):
                 row = self.create_prompt(turn)
@@ -137,6 +143,7 @@ class _Ingest:
         self.result.turns_bound += 1
         opener = turn.opener
         w.update_prompt_from_transcript(self.cur, row, {
+            "uuid": opener.get("uuid"),
             "entrypoint": opener.get("entrypoint"), "client_version": opener.get("version"),
             "mode": opener.get("permissionMode"), "parent_uuid": opener.get("parentUuid"),
             "input_kind": turn.kind, "command_name": turn.command_name, "link_method": link})
@@ -153,21 +160,33 @@ class _Ingest:
             return False
         return bool(turn.messages or turn.interrupt_reason or turn.jsonl_prompt_id in self.pids_with_tools)
 
-    def text_match(self, pid: str, text: str) -> Optional[str]:
-        """A row an old client's UserPromptSubmit stored without Claude's prompt id."""
+    def text_match(self, pid: str, turn: Turn) -> Optional[str]:
+        """A row stored without Claude's prompt id. For a client that sends no prompt id to
+        hooks (before 2.1.196) or of unknown version: its UserPromptSubmit row, matched as before
+        (exact, then substring). For a client that sends ids, only a row an older copy of the
+        plugin stored: the same text, stored within prompt_match.NEAR_WINDOW_SECONDS of the
+        transcript's prompt."""
+        from src.common.prompt_identity import claude_sends_prompt_ids
         from src.core.prompt_match import find_db_prompt
-        row = find_db_prompt(self.cur, self.session_id, None, fix_text(text))
+        opener = turn.opener or {}
+        sends_ids = claude_sends_prompt_ids(opener.get("version")) is True
+        row = find_db_prompt(self.cur, self.session_id, None, fix_text(turn.text or ""),
+                             exact_only=sends_ids, near=_ist(opener.get("timestamp")) if sends_ids else None)
         if row:
             w.bind_prompt(self.cur, row, pid, "text_match")
         return row
 
     def create_prompt(self, turn: Turn) -> Optional[str]:
+        """A row for a turn no hook stored, with the id every writer derives for this turn
+        (src/common/prompt_identity.py): a writer that got there first has the same row."""
+        from src.common.prompt_identity import CLAUDE_CODE, prompt_row_id
         opener = turn.opener or {}
         text = fix_text(turn.text or "")
         if not text.strip():
             return None
+        prompt_id = prompt_row_id(CLAUDE_CODE, self.session_id, turn.jsonl_prompt_id)
         row = {
-            "prompt_id": turn.jsonl_prompt_id, "session_id": self.session_id, "uuid": opener.get("uuid"),
+            "prompt_id": prompt_id, "session_id": self.session_id, "uuid": opener.get("uuid"),
             "parent_uuid": opener.get("parentUuid"), "prompt": text,
             "timestamp": _ist(opener.get("timestamp")) or get_now_ist_iso(),
             "entrypoint": opener.get("entrypoint"), "client_version": opener.get("version"),
@@ -176,9 +195,10 @@ class _Ingest:
             "input_kind": turn.kind, "command_name": turn.command_name, "link_method": "created_from_transcript",
         }
         if not w.insert_prompt(self.cur, row):
-            return None
+            exists = self.cur.execute("SELECT 1 FROM USER_PROMPT WHERE prompt_id = ?", (prompt_id,)).fetchone()
+            return prompt_id if exists else None
         self.result.prompts_created += 1
-        return turn.jsonl_prompt_id
+        return prompt_id
 
     def row_of(self, pid: Optional[str]) -> Optional[str]:
         """The prompt row the work of a turn belongs to (its tools, messages, agent runs): the
@@ -278,6 +298,8 @@ class _Ingest:
         for turn in self.model.turns_in_order():
             final = turn.final
             row = self.rows.get(turn.jsonl_prompt_id)
+            if turn.final_pending and row is not None:
+                self.result.held.add(turn.jsonl_prompt_id)    # read again: its reply is still to come
             if final is None or row is None or not turn.closed:
                 continue
             try:
@@ -310,10 +332,12 @@ class _Ingest:
                 "agent_id": tool.agent_id, "status": tool.status, "denial_kind": tool.denial_kind})
             if inserted:
                 self.result.tools_new += 1
-                if tool.name == MCP_OBS_TOOL and tool.agent_id is None:
-                    self.new_obs.append((tool, row))
             else:
                 self.result.tools_updated += 1
+            # Every observation call this read sees, new or not: each is saved once by its
+            # tool_use_id, so one whose save failed earlier is saved now.
+            if tool.name == MCP_OBS_TOOL and tool.agent_id is None and tool.has_result:
+                self.new_obs.append((tool, row))
             msg = self.model.messages.get(tool.message_id)
             tokens = msg.tokens() if (msg is not None and tool.first_in_message and msg.counts_usage) else {}
             w.upsert_tool_tokens(self.cur, tool.tool_use_id, tool.message_id, tokens)
@@ -423,9 +447,10 @@ class _Ingest:
         """A fingerprint of the field names each transcript record type carried in this read
         (src/common/hook_payload_log.py): a field Claude Code starts writing is logged once."""
         try:
-            from src.common.hook_payload_log import SOURCE_TRANSCRIPT, note_fields
+            from src.common.hook_payload_log import note_fields
+            from src.integrations.claude.hook_payloads import TRANSCRIPT_SOURCE
             for record_type, names in self.model.record_types.items():
-                note_fields(self.cur, SOURCE_TRANSCRIPT, record_type, names, self.model.client_version)
+                note_fields(self.cur, TRANSCRIPT_SOURCE, record_type, names, self.model.client_version)
         except Exception as e:
             logger.debug(f"Transcript field fingerprints not kept: {e}")
 
@@ -445,7 +470,8 @@ class _Ingest:
                     logger.info(f"OBS_REJECTED skipped a draft the MCP server refused: "
                                 f"{str(data.get('title', ''))[:60]!r}")
                     continue
-                if save_observation(session_id=self.session_id, prompt_id=row, obs_data=data, conn=self.conn):
+                if save_observation(session_id=self.session_id, prompt_id=row, obs_data=data, conn=self.conn,
+                                    tool_use_id=tool.tool_use_id):
                     self.result.observations += 1
             except Exception as e:
                 logger.warning(f"Could not save an observation: {e}")
@@ -468,7 +494,10 @@ class _Ingest:
             return self.result
         w._ensure_columns(self.cur)
         cwd = self.cwd or self.opener_cwd()
-        w.ensure_session(self.cur, self.session_id, cwd, self.transcript_path, self.session_start_time())
+        from src.common.prompt_identity import CLAUDE_CODE
+        from src.integrations.claude.extractor import extract_project_info
+        w.ensure_session(self.cur, self.session_id, cwd, self.transcript_path, self.session_start_time(),
+                         client=CLAUDE_CODE, project=extract_project_info(cwd or ""))
         for turn in self.model.turns_in_order():
             self.bind_turn(turn)
         self.write_messages()
@@ -545,9 +574,11 @@ def ingest_transcript(path, session_id: str, reader: str, *, cwd: Optional[str] 
         window = read_window(path, "stop", conn=sqlite3.connect(":memory:"), include_workflow_agents=True)
     else:
         window = read_window(path, reader, conn=conn, include_workflow_agents=True)
+    from src.common.agent_facts import hook_ended_runs
     model = parse_session(window.events, session_id, agent_meta=window.agent_meta,
                           ended_prompt_ids=ended_prompt_ids, final_text_hints=final_text_hints,
-                          latest_turn_ended=latest_turn_ended)
+                          latest_turn_ended=latest_turn_ended,
+                          agent_stops=hook_ended_runs(conn.cursor(), session_id))
     result = ingest_session(model, session_id, conn, cwd=cwd, transcript_path=str(path))
     result.read = window.describe()
     if not full:

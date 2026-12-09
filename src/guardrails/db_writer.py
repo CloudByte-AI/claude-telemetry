@@ -14,11 +14,19 @@ event_id) and deletes only the files it wrote, so concurrent drains are safe.
     ask PostToolUse saw run (asks.py)         -> approved (the tool ran: the only
                                                  evidence for a subagent's call,
                                                  which never gets a TOOL row)
-    ask, TOOL row whose output is Claude
-         Code's rejection message             -> rejected
-    ask, any other TOOL row                   -> approved (the tool ran)
+    ask, TOOL row the client marked denied    -> rejected (TOOL.status, the client's own
+                                                 denial kind: it never ran)
+    ask, TOOL row marked completed or error   -> approved (the tool ran)
+    ask, TOOL row with no status (older rows):
+         output is Claude Code's rejection    -> rejected
+         any other output                     -> approved
     ask, no TOOL row, turn over               -> rejected (it never ran)
     ask, no TOOL row, turn still running      -> NULL, re-checked on every drain
+
+A turn is over when its USER_PROMPT row has an outcome (set by the turn's end hooks) or a
+legacy status, when a turn that did not start before it was stored after it, or when the
+session ended. A turn recovered later from the transcript but older than the asking turn
+ends nothing. A database without these columns gets the rules that need none.
 
 Cursor's before* hooks carry no tool_use_id, so each such event is linked to the
 earliest TOOL row of the same prompt with the same tool_input_hash, recorded
@@ -260,8 +268,12 @@ def resolve_user_decision(cursor, row: dict) -> str | None:
         return APPROVED
 
     try:
-        found, output = _tool_output(cursor, tool_use_id)
+        found, output, status = _tool_output(cursor, tool_use_id)
         if found:
+            if status == "denied":
+                return REJECTED
+            if status in ("completed", "error"):
+                return APPROVED
             return REJECTED if is_rejection(output) else APPROVED
         if _turn_is_over(cursor, row):
             return REJECTED
@@ -439,34 +451,36 @@ def _output_text(output_json: str | None) -> str:
     return value if isinstance(value, str) else ""
 
 
-def _tool_output(cursor, tool_use_id: str) -> tuple[bool, str | None]:
-    """(TOOL row exists, its stored output)."""
-    cursor.execute("SELECT output_json FROM TOOL WHERE tool_id = ? LIMIT 1", (tool_use_id,))
-    found = cursor.fetchone()
-    return (True, found[0]) if found else (False, None)
+def _tool_output(cursor, tool_use_id: str) -> tuple[bool, str | None, str | None]:
+    """(TOOL row exists, its stored output, its status). Status None on a database whose TOOL
+    table has no status column yet."""
+    try:
+        cursor.execute("SELECT output_json, status FROM TOOL WHERE tool_id = ? LIMIT 1", (tool_use_id,))
+        found = cursor.fetchone()
+        return (True, found[0], found[1]) if found else (False, None, None)
+    except Exception:
+        cursor.execute("SELECT output_json FROM TOOL WHERE tool_id = ? LIMIT 1", (tool_use_id,))
+        found = cursor.fetchone()
+        return (True, found[0], None) if found else (False, None, None)
 
 
 def _turn_is_over(cursor, row: dict) -> bool:
     """
     Whether the turn that raised this ask has finished, so a tool that has not
-    run by now never will: the prompt has a final status, a later prompt exists
-    in the same session, or the session has ended.
+    run by now never will: the prompt has an outcome or a final status, a later
+    prompt exists in the same session, or the session has ended.
     """
     session_id = row.get("session_id")
     prompt_id = row.get("prompt_id")
 
     if prompt_id:
         prompts = _prompt_rows(cursor, prompt_id)
-        if any(status for _, status in prompts):
+        if any(status or outcome for _, status, outcome, _ in prompts):
             return True
         if prompts and session_id:
             # Latest copy: the same prompt can appear twice in USER_PROMPT.
-            latest = max(rowid for rowid, _ in prompts)
-            cursor.execute(
-                "SELECT 1 FROM USER_PROMPT WHERE session_id = ? AND rowid > ? LIMIT 1",
-                (session_id, latest),
-            )
-            if cursor.fetchone():
+            latest, _, _, started_at = max(prompts, key=lambda found: found[0])
+            if _later_turn_stored(cursor, session_id, latest, _when(started_at)):
                 return True
 
     if session_id:
@@ -480,13 +494,44 @@ def _turn_is_over(cursor, row: dict) -> bool:
 
 def _prompt_rows(cursor, prompt_id: str) -> list:
     """
-    (rowid, status) of the USER_PROMPT rows for the prompt id an event carries.
+    (rowid, status, outcome, timestamp) of the USER_PROMPT rows for the prompt id
+    an event carries; outcome and timestamp None on a database without them.
 
     Claude Code's prompt_id is USER_PROMPT.jsonl_prompt_id, while Cursor's
     generation_id IS USER_PROMPT.prompt_id. Both columns are indexed.
     """
-    cursor.execute(
-        "SELECT rowid, status FROM USER_PROMPT WHERE prompt_id = ? OR jsonl_prompt_id = ?",
-        (prompt_id, prompt_id),
-    )
-    return cursor.fetchall()
+    try:
+        cursor.execute(
+            "SELECT rowid, status, outcome, timestamp FROM USER_PROMPT WHERE prompt_id = ? OR jsonl_prompt_id = ?",
+            (prompt_id, prompt_id),
+        )
+        return cursor.fetchall()
+    except Exception:
+        cursor.execute(
+            "SELECT rowid, status FROM USER_PROMPT WHERE prompt_id = ? OR jsonl_prompt_id = ?",
+            (prompt_id, prompt_id),
+        )
+        return [(rowid, status, None, None) for rowid, status in cursor.fetchall()]
+
+
+def _later_turn_stored(cursor, session_id: str, rowid: int, started: datetime | None) -> bool:
+    """
+    Whether the session has a USER_PROMPT row stored after `rowid` that did not
+    start before the asking turn (`started`). A missed older turn that recovery
+    stores later has a higher rowid but an earlier time: it ends nothing. A row
+    or a turn without a time counts, as before times were compared.
+    """
+    try:
+        cursor.execute(
+            "SELECT timestamp FROM USER_PROMPT WHERE session_id = ? AND rowid > ? ORDER BY rowid",
+            (session_id, rowid),
+        )
+    except Exception:
+        cursor.execute(
+            "SELECT 1 FROM USER_PROMPT WHERE session_id = ? AND rowid > ? LIMIT 1", (session_id, rowid))
+        return cursor.fetchone() is not None
+    for (stamp,) in cursor:
+        when = _when(stamp) if started is not None else None
+        if started is None or when is None or when >= started:
+            return True
+    return False

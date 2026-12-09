@@ -125,6 +125,7 @@ class Turn:
     closed: bool = False                          # nothing more will be added to it
     blocked: bool = False                         # a hook blocked the prompt: it never ran
     later_opener_seen: bool = False
+    final_pending: bool = False                   # ended, but its final reply is not in the file yet
 
     @property
     def final(self) -> Optional[AssistantMsg]:

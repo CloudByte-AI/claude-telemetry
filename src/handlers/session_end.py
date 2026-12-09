@@ -65,7 +65,7 @@ def handle_session_end():
 
         # The payload's envelope and its field fingerprint (src/common/hook_payload_log.py).
         try:
-            from src.common.hook_payload_log import record as record_hook_payload
+            from src.integrations.claude.hook_payloads import record as record_hook_payload
             record_hook_payload("SessionEnd", hook_data)
         except Exception as e:
             logger.debug(f"Hook payload not kept: {e}")

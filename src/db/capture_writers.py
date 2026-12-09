@@ -58,9 +58,12 @@ def _ensure_columns(cur: sqlite3.Cursor) -> None:
 # -- sessions and prompts ---------------------------------------------------------------
 
 def ensure_session(cur: sqlite3.Cursor, session_id: str, cwd: Optional[str], transcript_path: Optional[str],
-                   created_at: str, client: str = "claude_code") -> bool:
+                   created_at: str, *, client: str, project: Dict[str, Any]) -> bool:
     """The SESSION row (and its PROJECT), created at the session's first activity. An
     existing row gains an absolute transcript path when it only had a relative one.
+    client: SESSION.client of the caller ("claude_code", "cursor", ...), always stated.
+    project: the caller's PROJECT row (project_id, name, path, created_at); every client
+    derives project_id with the same hash, so a folder is one project.
     True when it was created now."""
     row = cur.execute("SELECT transcript_path, end_reason FROM SESSION WHERE session_id = ?", (session_id,)).fetchone()
     if row is not None:
@@ -70,8 +73,6 @@ def ensure_session(cur: sqlite3.Cursor, session_id: str, cwd: Optional[str], tra
             # The capture sweep took it for ended (no SessionEnd), but it goes on: open again.
             cur.execute("UPDATE SESSION SET ended_at = NULL, end_reason = NULL WHERE session_id = ?", (session_id,))
         return False
-    from src.integrations.claude.extractor import extract_project_info
-    project = extract_project_info(cwd or "")
     cur.execute("INSERT OR IGNORE INTO PROJECT (project_id, name, path, created_at) VALUES (?, ?, ?, ?)",
                 (project["project_id"], project["name"], project["path"], project["created_at"]))
     cur.execute("INSERT OR IGNORE INTO SESSION (session_id, project_id, cwd, transcript_path, created_at, client) "
@@ -114,7 +115,7 @@ def bind_prompt(cur: sqlite3.Cursor, prompt_id: str, jsonl_prompt_id: str, link_
                 (jsonl_prompt_id, link_method, prompt_id, link_method))
 
 
-_PROMPT_FILL = ("entrypoint", "client_version", "mode", "git_branch", "parent_uuid", "link_method")
+_PROMPT_FILL = ("uuid", "entrypoint", "client_version", "mode", "git_branch", "parent_uuid", "link_method")
 _PROMPT_LATEST = ("input_kind", "command_name")
 
 

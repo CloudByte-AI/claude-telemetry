@@ -111,9 +111,11 @@ def create_tables(conn: sqlite3.Connection) -> None:
     """)
 
     # ---------------- USER_PROMPT ----------------
-    # prompt_id      : stable auto-gen UUID - URL key, never changes (Claude Code);
-    #                  Cursor uses the hook's generation_id directly instead
-    # jsonl_prompt_id: real ID from Claude Code JSONL - stored by stop() hook
+    # prompt_id      : stable UUID - URL key, never changes. Derived from the client's own turn
+    #                  id when it has one (src/common/prompt_identity.py), else random (Claude
+    #                  Code); Cursor uses the hook's generation_id directly instead
+    # jsonl_prompt_id: the client's own id of the turn (Claude Code's promptId, from the hook
+    #                  or the transcript); the name is historical, the value is client-neutral
     # entrypoint     : client used for this prompt (claude-vscode, claude-terminal, etc.)
     # client_version : app version at time of prompt - Claude Code version or Cursor version,
     #                  shared column across both clients (renamed from claude_version)
@@ -369,19 +371,22 @@ CREATE TABLE IF NOT EXISTS TRANSCRIPT_READ_STATE (
 
 # -- v5: data capture ----------------------------------------------------------
 #
-# Every message, model request, agent and turn input of a Claude Code session,
-# each keyed by Claude Code's own ids, so a row can be found again from any
-# source and is never stored twice. Purely additive: new tables, and nullable
-# columns on released tables (V5_ADDED_COLUMNS).
+# Every message, model request, agent and turn input of a session, for any client,
+# each keyed by the client's own ids (Claude Code is the first source), so a row can
+# be found again from any source and is never stored twice. The client of a row is
+# SESSION.client (join on session_id); free-text kind columns hold each client's own
+# vocabulary. Purely additive: new tables, and nullable columns on released tables
+# (V5_ADDED_COLUMNS). A column a client cannot fill stays NULL for it.
 #
 # No foreign keys on the new tables: a row is kept even when the row it points
 # at is late or missing (a turn written before its prompt row, an agent whose
 # launching call is in a file already deleted). Join with LEFT JOIN.
 #
 # Ids used throughout:
-#   jsonl_prompt_id  Claude Code's prompt id of the turn (USER_PROMPT.jsonl_prompt_id)
+#   jsonl_prompt_id  the client's own id of the turn (Claude Code: promptId), as in
+#                    USER_PROMPT.jsonl_prompt_id; the name is historical
 #   prompt_id        USER_PROMPT.prompt_id of that turn, when the row exists
-#   message_id       Claude's message id; one per model request (request_id is 1:1)
+#   message_id       the client's id of the model's message; one per model request
 #   agent_id         the subagent's id; NULL = the main conversation
 #
 # Text columns hold the same kind of content the plugin already stores (prompt
@@ -425,6 +430,7 @@ V5_TABLES_DDL = (
         cache_creation_tokens    INTEGER,
         cache_creation_5m_tokens INTEGER,
         cache_creation_1h_tokens INTEGER,
+        reasoning_tokens         INTEGER,  -- reasoning output a client reports apart from output_tokens
         tool_use_count           INTEGER,
         timestamp                DATETIME
     )
@@ -474,12 +480,15 @@ V5_TABLES_DDL = (
         output_tokens         INTEGER,
         cache_read_tokens     INTEGER,
         cache_creation_tokens INTEGER,
+        reasoning_tokens      INTEGER,
         final_text            TEXT,
+        end_source            TEXT,    -- hook: the client's agent-stop hook ended the run (its status
+                                       -- and final text win over a later read); NULL: the transcript
         PRIMARY KEY (agent_id, jsonl_prompt_id)
     )
     """,
-    # Inputs that joined a running turn instead of starting one: a message typed while
-    # Claude worked, a background report or a peer message absorbed mid-turn.
+    # Inputs that joined a running turn instead of starting one: a message typed while the
+    # model worked, a background report or a peer message absorbed mid-turn.
     """
     CREATE TABLE IF NOT EXISTS TURN_INPUT (
         input_id        TEXT PRIMARY KEY,
@@ -537,9 +546,10 @@ V5_TABLES_DDL = (
         PRIMARY KEY (source, event_name, signature)
     )
     """,
-    # Claude Code's own cost record for the session (its transcript `cost-state`): one row per
-    # Claude Code process that wrote it, the latest values it wrote (a running total). Kept
-    # next to the plugin's own token counts as a cross-check; the plugin computes no cost.
+    # The client's own cost record for the session, when it keeps one (Claude Code: its
+    # transcript `cost-state`): one row per client process that wrote it, the latest values it
+    # wrote (a running total). Kept next to the plugin's own token counts as a cross-check; the
+    # plugin computes no cost. A client without such a record has no rows here.
     """
     CREATE TABLE IF NOT EXISTS SESSION_COST (
         session_id                      TEXT NOT NULL,
@@ -557,7 +567,8 @@ V5_TABLES_DDL = (
         PRIMARY KEY (session_id, process_started_at)
     )
     """,
-    # How long each of this plugin's hooks took, as Claude Code itself measured it.
+    # How long each of this plugin's hooks took, as the client itself measured it (Claude Code:
+    # its transcript's hook records).
     """
     CREATE TABLE IF NOT EXISTS HOOK_RUN (
         run_id          TEXT PRIMARY KEY,
@@ -587,14 +598,22 @@ V5_ADDED_COLUMNS = (
     ("USER_PROMPT", "outcome_reason", "TEXT"),
     ("USER_PROMPT", "link_method", "TEXT"),
     # agent_id: the subagent that made the call, NULL = the main conversation.
-    # status: completed | error | denied | interrupted; denial_kind: Claude Code's
-    #   toolDenialKind (user-rejected, permission-rule, automode-blocked, ...).
+    # status: completed | error | denied | interrupted; denial_kind: the client's own denial
+    #   kind (Claude Code: toolDenialKind - user-rejected, permission-rule, automode-blocked, ...).
     ("TOOL", "agent_id", "TEXT"),
     ("TOOL", "status", "TEXT"),
     ("TOOL", "denial_kind", "TEXT"),
     # The model request the tool call belongs to. The usage of a request is on the
     # TOOL_TOKENS row of its first call only (0 on the others), so sums count it once.
     ("TOOL_TOKENS", "message_id", "TEXT"),
+    # The record_observation tool call an observation came from: one observation per call,
+    # whichever read saves it. NULL on rows from before, and from clients that give no id.
+    ("HOOK_OBSERVATION", "tool_use_id", "TEXT"),
+    # Reasoning output reported apart from output_tokens (OpenAI-style clients); NULL for a
+    # client that counts it inside output_tokens (Claude Code).
+    ("MODEL_REQUEST", "reasoning_tokens", "INTEGER"),
+    ("AGENT_RUN", "reasoning_tokens", "INTEGER"),
+    ("AGENT_RUN", "end_source", "TEXT"),
 )
 
 V5_INDEXES = (
@@ -611,6 +630,7 @@ V5_INDEXES = (
     "CREATE INDEX IF NOT EXISTS idx_hook_payload_received ON HOOK_PAYLOAD(received_at)",
     "CREATE INDEX IF NOT EXISTS idx_hook_payload_session ON HOOK_PAYLOAD(session_id)",
     "CREATE INDEX IF NOT EXISTS idx_hook_run_session ON HOOK_RUN(session_id)",
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_obs_tool_use ON HOOK_OBSERVATION(tool_use_id) WHERE tool_use_id IS NOT NULL",
 )
 
 # The table each DDL creates, in the same order (read from the DDL, so the two cannot drift).

@@ -23,7 +23,7 @@ for drift detection), and a missing field degrades one value, never the read.
 
 import hashlib
 import re
-from typing import Any, Dict, Iterable, List, Optional
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from src.integrations.claude import message_kinds as kinds
 from src.integrations.claude.session_model import (
@@ -94,9 +94,11 @@ def _result_text(item: Dict[str, Any]) -> str:
 class _Builder:
     def __init__(self, session_id: str, agent_meta: Dict[str, Dict[str, Any]],
                  ended_prompt_ids: Iterable[str], final_text_hints: Dict[str, str],
-                 latest_turn_ended: bool = False):
+                 latest_turn_ended: bool = False,
+                 agent_stops: Optional[Dict[Tuple[str, str], Optional[str]]] = None):
         self.session_id = session_id
         self.latest_turn_ended = latest_turn_ended
+        self.agent_stops = dict(agent_stops or {})
         self.agent_meta = agent_meta or {}
         self.ended = set(p for p in ended_prompt_ids if p)
         self.final_hints = {k: v for k, v in (final_text_hints or {}).items() if k and v}
@@ -508,7 +510,7 @@ class _Builder:
                 if denial:
                     tool.status, tool.denial_kind = "denied", denial
                 elif tool.is_error:
-                    tool.status = "interrupted" if "interrupted" in result["text"].lower() else "error"
+                    tool.status = "error"
                 else:
                     tool.status = "completed"
             if tool.name in AGENT_TOOL_NAMES and isinstance(tool.result_meta, dict):
@@ -584,9 +586,18 @@ class _Builder:
                     tool.status = "interrupted"
 
     def assign_roles(self) -> None:
+        """The final reply of each closed turn:
+          1. the message whose text is the Stop hook's last_assistant_message (2.1.196+);
+          2. an interrupted turn, or one an API error ended: the last thing Claude said;
+          3. else the last message that ended the turn (no tool call, an ending stop reason):
+             a message that called a tool is narration, never the reply;
+          4. else, for a client that records no stop reasons at all, the last text message.
+        A newest turn with no such message yet is final_pending: the transcript has not caught
+        up with the end the hook reported, so no reply is chosen now (a later read does)."""
         for t in self.model.turns.values():
             texts = [m for m in t.messages if m.text or m.is_synthetic or m.is_api_error]
             final = None
+            t.final_pending = False
             if t.closed:
                 candidates = [m for m in texts if m.text and not m.is_synthetic and not m.is_api_error]
                 hint = self.final_hints.get(t.jsonl_prompt_id)
@@ -597,7 +608,16 @@ class _Builder:
                             final = m
                             break
                 if final is None and candidates:
-                    final = candidates[-1]
+                    if t.interrupt_reason or t.api_error:
+                        final = candidates[-1]
+                    elif any(m.stop_reason for m in candidates):
+                        ended = [m for m in candidates
+                                 if not m.tool_use_ids and m.stop_reason in _ENDING_STOP_REASONS]
+                        final = ended[-1] if ended else None
+                    else:
+                        final = candidates[-1]
+                t.final_pending = (final is None and bool(hint or candidates) and not t.later_opener_seen
+                                   and not t.interrupt_reason and not t.api_error)
             for seq, m in enumerate(t.messages, start=1):
                 m.seq = seq
                 if m.is_synthetic:
@@ -621,7 +641,13 @@ class _Builder:
                 msgs = [self.model.messages[m] for m in run.message_ids if m in self.model.messages]
                 msgs.sort(key=lambda m: m.order)
                 texts = [m for m in msgs if m.text and not m.is_synthetic]
-                run.final_text = texts[-1].text if texts else ""
+                stopped = (agent.agent_id, run.jsonl_prompt_id) in self.agent_stops
+                hint = self.agent_stops.get((agent.agent_id, run.jsonl_prompt_id)) or ""
+                final = texts[-1] if texts else None
+                if hint.strip():
+                    want = re.sub(r"\s+", " ", hint).strip()
+                    final = next((m for m in reversed(texts) if re.sub(r"\s+", " ", m.text).strip() == want), final)
+                run.final_text = hint if hint.strip() else (final.text if final else "")
                 for seq, m in enumerate(msgs, start=1):
                     m.seq = seq
                     if m.is_synthetic:
@@ -632,7 +658,7 @@ class _Builder:
                         m.role = "narration"
                 latest = index == len(runs) - 1
                 turn = self.model.turns.get(run.jsonl_prompt_id)
-                if not latest:
+                if stopped or not latest:
                     run.status = "completed"
                 elif meta.get("finished") or (isinstance(agent.reported, dict)
                                                and agent.reported.get("status") == "completed"):
@@ -641,15 +667,16 @@ class _Builder:
                     run.status = "interrupted"
                 else:
                     run.status = "running"
-                if run.status == "completed" and texts:
-                    texts[-1].role = "final"
+                if run.status == "completed" and final is not None:
+                    final.role = "final"
 
 
 def parse_session(events: List[Dict[str, Any]], session_id: str = "",
                   agent_meta: Optional[Dict[str, Dict[str, Any]]] = None,
                   ended_prompt_ids: Iterable[str] = (),
                   final_text_hints: Optional[Dict[str, str]] = None,
-                  latest_turn_ended: bool = False) -> SessionModel:
+                  latest_turn_ended: bool = False,
+                  agent_stops: Optional[Dict[Tuple[str, str], Optional[str]]] = None) -> SessionModel:
     """Build the SessionModel of one read.
 
     ended_prompt_ids: turns a hook said are over (Stop, StopFailure, Interrupt), so their
@@ -658,9 +685,11 @@ def parse_session(events: List[Dict[str, Any]], session_id: str = "",
     reply exactly when two messages could be.
     latest_turn_ended: a Stop hook that names no turn (clients before 2.1.196): the latest
     turn of the read is over.
+    agent_stops: {(agent id, prompt id): the agent-stop hook's final text} for runs that hook
+    ended (src/common/agent_facts.py): completed, and that text is their final text.
     """
     builder = _Builder(session_id, agent_meta or {}, ended_prompt_ids, final_text_hints or {},
-                       latest_turn_ended)
+                       latest_turn_ended, agent_stops)
     builder.read(events)
     builder.link()
     return builder.model

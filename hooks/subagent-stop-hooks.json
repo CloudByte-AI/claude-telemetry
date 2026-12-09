@@ -1,0 +1,17 @@
+{
+  "description": "CloudByte agent run end: an agent finished its work for a turn, with its final message. Kept apart from hooks.json and async: the hook never keeps an agent running, and a release that rejects this file loses only this hook.",
+  "hooks": {
+    "SubagentStop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "uv run -q --no-sync --directory \"${CLAUDE_PLUGIN_ROOT}\" -m src.main subagent_stop",
+            "timeout": 60,
+            "async": true
+          }
+        ]
+      }
+    ]
+  }
+}

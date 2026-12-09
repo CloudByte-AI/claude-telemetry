@@ -12,14 +12,15 @@ names it carried, per source and event (CAPTURE_FINGERPRINT). A field name never
 for that event is logged once, so a client update that adds a field shows up at once, and the
 stored sets show which fields a client version stopped sending.
 
+Client-neutral: the caller names the source ("<client>_hook", "<client>_transcript", e.g.
+"claude_hook") and the client version; nothing here knows a client.
+
 Not used on the PreToolUse / PostToolUse hot path. A write that fails (the database locked)
 puts the envelope in the outbox (src/common/outbox.py) instead of losing it. Never raises.
 """
 
 import hashlib
 import json
-import os
-import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, Iterable, List, Optional
 
@@ -28,8 +29,6 @@ from src.common.logging import get_logger
 
 logger = get_logger(__name__)
 
-SOURCE_HOOK = "claude_hook"
-SOURCE_TRANSCRIPT = "claude_transcript"
 CONTENT_KEYS = frozenset({"prompt", "tool_input", "tool_response", "last_assistant_message", "message", "content",
                           "agent_message", "output", "stdout", "stderr", "result", "summary", "text"})
 LONG_TEXT = 512
@@ -68,14 +67,6 @@ def field_names(payload: Any) -> List[str]:
     return sorted(set(names))
 
 
-def _client_version() -> Optional[str]:
-    try:
-        from src.integrations.claude.message_kinds import client_version_from_env
-        return client_version_from_env(os.environ)
-    except Exception:
-        return None
-
-
 def note_fields(cur, source: str, event_name: str, names: Iterable[str], client_version: Optional[str]) -> List[str]:
     """Count one sighting of this set of field names; return (and log once) the names this
     source and event never carried before."""
@@ -107,18 +98,21 @@ def note_fields(cur, source: str, event_name: str, names: Iterable[str], client_
     return new
 
 
-def _row(event_name: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+def _row(event_name: str, payload: Dict[str, Any], source: str, client_version: Optional[str]) -> Dict[str, Any]:
     body = json.dumps(envelope(payload), sort_keys=True, separators=(",", ":"), default=str)
     if len(body) > MAX_ENVELOPE_CHARS:
         body = json.dumps(envelope(payload, long_text=64), sort_keys=True, separators=(",", ":"), default=str)
     if len(body) > MAX_ENVELOPE_CHARS:
         body = json.dumps({"truncated": True, "fields": field_names(payload)}, separators=(",", ":"))
     prompt_id = payload.get("prompt_id")
+    # The id is the envelope's own hash: the same hook call recorded twice (a second copy of the
+    # plugin on this database, an outbox retry) is one row, counted once.
+    event_id = hashlib.sha256(f"{source}|{event_name}|{body}".encode("utf-8")).hexdigest()[:32]
     return {
-        "event_id": str(uuid.uuid4()), "source": SOURCE_HOOK, "event_name": event_name,
+        "event_id": event_id, "source": source, "event_name": event_name,
         "session_id": payload.get("session_id") if isinstance(payload.get("session_id"), str) else None,
         "jsonl_prompt_id": prompt_id if isinstance(prompt_id, str) else None,
-        "client_version": _client_version(), "envelope_json": body,
+        "client_version": client_version, "envelope_json": body,
         "received_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "field_names": field_names(payload),
     }
@@ -129,17 +123,20 @@ def _write(cur, row: Dict[str, Any]) -> None:
                 "client_version, envelope_json, received_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                 (row["event_id"], row["source"], row["event_name"], row["session_id"], row["jsonl_prompt_id"],
                  row["client_version"], row["envelope_json"], row["received_at"]))
-    note_fields(cur, row["source"], row["event_name"], row.get("field_names") or [], row["client_version"])
+    if cur.rowcount > 0:                 # a sighting is counted once, with its row
+        note_fields(cur, row["source"], row["event_name"], row.get("field_names") or [], row["client_version"])
 
 
-def record(event_name: Optional[str], payload: Any, conn=None) -> bool:
-    """Keep a hook payload's envelope and its fingerprint. True when written now; a failed
+def record(event_name: Optional[str], payload: Any, *, source: str, client_version: Optional[str] = None,
+           conn=None) -> bool:
+    """Keep a hook payload's envelope and its fingerprint, under `source` (the client's hook,
+    e.g. "claude_hook") and the client version that sent it. True when written now; a failed
     write waits in the outbox. Never raises."""
     if not isinstance(payload, dict):
         return False
     event_name = event_name or payload.get("hook_event_name") or "unknown"
     try:
-        row = _row(event_name, payload)
+        row = _row(event_name, payload, source, client_version)
     except Exception as e:
         logger.debug(f"Hook payload not kept: {e}")
         return False

@@ -5,10 +5,12 @@ Called when the user submits a prompt.
 Stores the prompt in the USER_PROMPT and RAW_LOG tables.
 Also reminds Claude to emit obs blocks in its response.
 
-prompt_id is always a generated UUID at insert time.
-The stop hook reads from JSONL and updates jsonl_prompt_id on the stored record.
-Prompts containing non-ASCII characters (emojis, special symbols) are deferred
-entirely to the stop hook to avoid text representation mismatches.
+With Claude Code's prompt id (2.1.196+) the row's prompt_id is derived from it
+(src/common/prompt_identity.py) and the id itself is kept as jsonl_prompt_id. The same
+prompt delivered again stores nothing; other text under the same id is a message sent
+while that turn runs (TURN_INPUT). Without the id (an older client) the row gets a random
+prompt_id and the transcript reader links it by text; its non-ASCII prompts are left to
+the transcript reader, because their text can differ between the two.
 """
 
 import json
@@ -60,7 +62,10 @@ def ensure_session_initialized(session_id: str, cwd: str, transcript_path: str =
 
     try:
         conn = get_db_connection()
-        if ensure_session(conn.cursor(), session_id, cwd, transcript_path, get_now_ist_iso()):
+        from src.common.prompt_identity import CLAUDE_CODE
+        from src.integrations.claude.extractor import extract_project_info
+        if ensure_session(conn.cursor(), session_id, cwd, transcript_path, get_now_ist_iso(),
+                          client=CLAUDE_CODE, project=extract_project_info(cwd or "")):
             logger.info(f"Created session: {session_id}")
         conn.commit()
         _initialized_sessions.add(session_id)
@@ -244,23 +249,34 @@ def _prompt_time_facts(hook_data: dict, kind, turn_prompt_id) -> dict:
     return facts
 
 
-def _running_turn_row(session_id: str, turn_prompt_id) -> "str | None":
-    """The prompt row of the turn this prompt id already belongs to, if it has one: the hook
-    fired again for a message sent while that turn runs."""
+def _running_turn_row(session_id: str, turn_prompt_id) -> "tuple[str, str] | None":
+    """(row, stored prompt text) of the turn this prompt id already belongs to, if it has a
+    row: the hook fired again, for a message sent while that turn runs or for the same prompt
+    delivered twice (a second copy of the plugin)."""
     if not (session_id and turn_prompt_id):
         return None
     try:
         from src.db.manager import get_db_connection
         from src.db.capture_writers import find_prompt_row
-        return find_prompt_row(get_db_connection().cursor(), session_id, turn_prompt_id)
+        cur = get_db_connection().cursor()
+        row = find_prompt_row(cur, session_id, turn_prompt_id)
+        if row is None:
+            return None
+        found = cur.execute("SELECT prompt FROM USER_PROMPT WHERE prompt_id = ?", (row,)).fetchone()
+        return row, (found[0] if found else "") or ""
     except Exception as e:
         logger.debug(f"Running-turn lookup failed: {e}")
         return None
 
 
+def _same_text(a: str, b: str) -> bool:
+    return " ".join((a or "").split()) == " ".join((b or "").split())
+
+
 def _store_turn_input(session_id: str, turn_prompt_id: str, row: str, kind, text: str) -> None:
     """A message sent while a turn runs: an input of that turn (TURN_INPUT), never a prompt.
-    The transcript later records the same message; both compute the same id."""
+    The transcript later records the same message; both compute the same id, from the text
+    as Claude Code sent it (kind.text), not from the cleaned copy stored in `text`."""
     from src.common.time_utils import get_now_ist_iso
     from src.db.capture_writers import upsert_turn_input
     from src.db.manager import get_db_connection
@@ -268,25 +284,11 @@ def _store_turn_input(session_id: str, turn_prompt_id: str, row: str, kind, text
     from src.integrations.claude.transcript_parser import text_hash, turn_input_id
     input_kind = kinds.MID_TURN_MESSAGE if kind.kind in kinds.HUMAN_OPENER_KINDS else kind.kind
     conn = get_db_connection()
+    sent = kind.text or text
     upsert_turn_input(conn.cursor(), {
-        "input_id": turn_input_id(session_id, turn_prompt_id, input_kind, text), "session_id": session_id,
+        "input_id": turn_input_id(session_id, turn_prompt_id, input_kind, sent), "session_id": session_id,
         "prompt_id": row, "jsonl_prompt_id": turn_prompt_id, "input_kind": input_kind, "text": text,
-        "text_hash": text_hash(text), "source": "hook", "timestamp": get_now_ist_iso()})
-    conn.commit()
-
-
-def _store_session_event(session_id: str, turn_prompt_id, kind) -> None:
-    """A built-in command or shell-mode input: a session event, never a prompt row."""
-    import hashlib
-    from src.common.time_utils import get_now_ist_iso
-    from src.db.capture_writers import insert_session_event
-    from src.db.manager import get_db_connection
-    now = get_now_ist_iso()
-    event_id = "hook:" + hashlib.sha256(f"{session_id}|{turn_prompt_id}|{kind.kind}|{now}".encode()).hexdigest()[:24]
-    conn = get_db_connection()
-    insert_session_event(conn.cursor(), {"event_id": event_id, "session_id": session_id, "event_type": kind.kind,
-                                         "name": kind.command_name, "jsonl_prompt_id": turn_prompt_id,
-                                         "timestamp": now})
+        "text_hash": text_hash(sent), "source": "hook", "timestamp": get_now_ist_iso()})
     conn.commit()
 
 
@@ -343,7 +345,7 @@ def handle_user_prompt():
         hook_data = read_stdin_data()
 
         # The payload's envelope (content hashed, never stored) and its field fingerprint.
-        from src.common.hook_payload_log import record as record_hook_payload
+        from src.integrations.claude.hook_payloads import record as record_hook_payload
         record_hook_payload("UserPromptSubmit", hook_data)
 
         logger.info(f"hook_data keys: {list(hook_data.keys())}")
@@ -568,20 +570,26 @@ def handle_user_prompt():
         if _guardrails_warning:
             _accepted["systemMessage"] = f"Guardrails: {_guardrails_warning}"
 
-        # -- A message sent while a turn runs ---------------------------------
-        # Claude Code fires this hook again with the running turn's prompt id: the
-        # message joins that turn (TURN_INPUT), it is never a second prompt.
-        _running_row = _running_turn_row(session_id, turn_prompt_id)
-        if _running_row:
-            _store_turn_input(session_id, turn_prompt_id, _running_row, kind, prompt_text)
-            logger.info(f"Mid-turn {kind.kind} stored as an input of the running turn {turn_prompt_id}")
+        # -- A prompt id that already has a row ------------------------------
+        # The same text is the same prompt delivered again (a second copy of the plugin on
+        # this database): nothing to store. Other text is a message sent while that turn
+        # runs (Claude Code fires this hook again with the running turn's prompt id): it
+        # joins the turn (TURN_INPUT), it is never a second prompt.
+        _running = _running_turn_row(session_id, turn_prompt_id)
+        if _running:
+            _running_row, _running_text = _running
+            if _same_text(_running_text, prompt_text):
+                logger.info(f"Prompt {turn_prompt_id} is already stored as {_running_row}: nothing to add")
+            else:
+                _store_turn_input(session_id, turn_prompt_id, _running_row, kind, prompt_text)
+                logger.info(f"Mid-turn {kind.kind} stored as an input of the running turn {turn_prompt_id}")
             print(json.dumps(_accepted))
             return
 
         # -- Built-in commands and shell-mode input never run a model turn -----
+        # No prompt row. Their session event comes from the transcript, keyed by the
+        # record's own uuid, so it is stored once whichever read sees it.
         if kind.kind in (kinds.LOCAL_COMMAND, kinds.SHELL_INPUT):
-            if session_id:
-                _store_session_event(session_id, turn_prompt_id, kind)
             print(json.dumps(_accepted))
             return
 
@@ -617,11 +625,12 @@ def handle_user_prompt():
             print(json.dumps(_deferred))
             return
 
-        # prompt_id is always None here - a UUID is generated by process_user_prompt.
-        # Claude Code's own id for the turn (turn_prompt_id, 2.1.196+) is stored as
-        # jsonl_prompt_id, so the stop hook finds this record by that id; without it the
-        # stop hook falls back to matching the text and sets jsonl_prompt_id itself.
-        prompt_id = None
+        # The row's id comes from Claude Code's own id for the turn (turn_prompt_id,
+        # 2.1.196+; src/common/prompt_identity.py), which is also kept as jsonl_prompt_id:
+        # every later writer finds or computes the same row. Without it (an older client)
+        # the row gets a random id and the transcript reader links it by its text.
+        from src.common.prompt_identity import CLAUDE_CODE, prompt_row_id
+        prompt_id = prompt_row_id(CLAUDE_CODE, session_id, turn_prompt_id) if turn_prompt_id and session_id else None
         parent_uuid = None
         
         # ── Store prompt in DB ───────────────────────────────────────────────

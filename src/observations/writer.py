@@ -7,6 +7,7 @@ Saves extracted observations to the database.
 import json
 import os
 import uuid
+from pathlib import Path
 from src.common.time_utils import get_now_ist_iso
 from typing import Any, Dict, List, Optional
 
@@ -133,6 +134,7 @@ def save_observation(
     prompt_id: str,
     obs_data: Dict[str, Any],
     conn=None,
+    tool_use_id: Optional[str] = None,
 ) -> Optional[str]:
     """
     Save an observation to the database.
@@ -143,6 +145,11 @@ def save_observation(
         obs_data: Parsed observation dict from obs block
         conn: The database to write to; the plugin's own database when None. A caller that
             writes everything else to a given database passes it here too.
+        tool_use_id: The record_observation call it came from, when known: one observation
+            per call, so saving it again (a later read, a second plugin copy) changes nothing,
+            and two calls with the same text stay two observations. A row an older copy saved
+            for the same prompt and content without an id is claimed, not duplicated. Without
+            an id, one observation per prompt and content, as before.
 
     Returns:
         Observation ID if saved successfully, None otherwise
@@ -189,28 +196,43 @@ def save_observation(
         conn = conn or get_db_connection()
         cursor = conn.cursor()
 
-        # Dedup guard - skip if an observation with the same content already
-        # exists for this prompt.  Prevents duplicate rows when process_missed_pairs
-        # runs on every UserPromptSubmit for a session with a past interrupted
-        # MCP observation call (Bug #1).
-        cursor.execute(
-            "SELECT 1 FROM HOOK_OBSERVATION WHERE prompt_id = ? AND content_hash = ? LIMIT 1",
-            (prompt_id, content_hash),
-        )
-        if cursor.fetchone():
-            cursor.close()
-            logger.debug(
-                f"save_observation: skipping duplicate "
-                f"(prompt_id={prompt_id}, hash={content_hash})"
+        if tool_use_id:
+            cursor.execute("SELECT 1 FROM HOOK_OBSERVATION WHERE tool_use_id = ? LIMIT 1", (tool_use_id,))
+            if cursor.fetchone():
+                cursor.close()
+                return None
+            # A row an older copy saved for this content without an id: it is this call's.
+            cursor.execute(
+                "SELECT id FROM HOOK_OBSERVATION WHERE prompt_id = ? AND content_hash = ? "
+                "AND tool_use_id IS NULL LIMIT 1",
+                (prompt_id, content_hash),
             )
-            return None
+            legacy = cursor.fetchone()
+            if legacy:
+                cursor.execute("UPDATE HOOK_OBSERVATION SET tool_use_id = ? WHERE id = ?", (tool_use_id, legacy[0]))
+                conn.commit()
+                cursor.close()
+                return None
+        else:
+            # No call id: one observation per prompt and content.
+            cursor.execute(
+                "SELECT 1 FROM HOOK_OBSERVATION WHERE prompt_id = ? AND content_hash = ? LIMIT 1",
+                (prompt_id, content_hash),
+            )
+            if cursor.fetchone():
+                cursor.close()
+                logger.debug(
+                    f"save_observation: skipping duplicate "
+                    f"(prompt_id={prompt_id}, hash={content_hash})"
+                )
+                return None
 
-        cursor.execute("""
-            INSERT INTO HOOK_OBSERVATION (
-                id, session_id, prompt_id, title, subtitle, narrative,
-                text, facts, concepts, type, files_read, files_modified,
-                content_hash, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        columns = ("id, session_id, prompt_id, title, subtitle, narrative, text, facts, concepts, type, "
+                   "files_read, files_modified, content_hash, created_at"
+                   + (", tool_use_id" if tool_use_id else ""))
+        cursor.execute(f"""
+            INSERT OR IGNORE INTO HOOK_OBSERVATION ({columns})
+            VALUES ({", ".join("?" * (15 if tool_use_id else 14))})
         """, (
             obs_id,
             session_id,
@@ -226,12 +248,14 @@ def save_observation(
             files_modified,
             content_hash,
             get_now_ist_iso(),
+            *((tool_use_id,) if tool_use_id else ()),
         ))
+        inserted = cursor.rowcount > 0
 
         conn.commit()
         cursor.close()
 
-        return obs_id
+        return obs_id if inserted else None
 
     except Exception as e:
         logger.error(f"Failed to save observation: {e}", exc_info=True)
@@ -291,25 +315,39 @@ def get_session_observations(session_id: str) -> List[Dict[str, Any]]:
 
 def cleanup_duplicate_observations() -> int:
     """
-    Remove duplicate HOOK_OBSERVATION rows, keeping the earliest insertion
-    per (prompt_id, content_hash).  Uses SQLite rowid for stable ordering.
+    Remove duplicate HOOK_OBSERVATION rows of earlier plugin versions (rows with no
+    tool_use_id), keeping the earliest insertion per (prompt_id, content_hash). A row with
+    a tool_use_id is one tool call's observation and is never touched. Runs once per
+    database (a marker file beside it): the current writer never makes such duplicates,
+    and the scan reads the whole table.
 
     Returns the number of rows deleted.
     """
     try:
+        from src.common.paths import get_db_path
+        marker = Path(str(get_db_path()) + ".observation-cleanup-done")
+        if marker.exists():
+            return 0
         conn = get_db_connection()
         cursor = conn.cursor()
-        cursor.execute("""
+        columns = {row[1] for row in cursor.execute("PRAGMA table_info(HOOK_OBSERVATION)")}
+        legacy = "tool_use_id IS NULL" if "tool_use_id" in columns else "1"
+        cursor.execute(f"""
             DELETE FROM HOOK_OBSERVATION
-            WHERE rowid NOT IN (
+            WHERE {legacy} AND rowid NOT IN (
                 SELECT MIN(rowid)
                 FROM HOOK_OBSERVATION
+                WHERE {legacy}
                 GROUP BY prompt_id, content_hash
             )
         """)
         deleted = cursor.rowcount
         conn.commit()
         cursor.close()
+        try:
+            marker.write_text("done\n", encoding="utf-8")
+        except OSError:
+            pass
         if deleted:
             logger.info(
                 f"cleanup_duplicate_observations: removed {deleted} duplicate row(s)"

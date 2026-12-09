@@ -17,6 +17,7 @@ is capped at 256 characters) and user_decision (see db_writer).
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import time
@@ -59,9 +60,28 @@ def _session_root(call) -> str | None:
         return None
 
 
+def _event_id(decision, call) -> str:
+    """The same decision on the same tool call is one event, whichever copy of the plugin
+    recorded it (two installed copies both run the hook): the id is a hash of the hook, the
+    session, the tool_use_id, the input and the decision, and the drain keeps the first. A
+    call without a tool_use_id (some Cursor hooks) has nothing to recognise a repeat by, so
+    each evaluation keeps a random id. Reads every field defensively (a model check's call
+    has no hook name) and never raises: an event is never lost to its id."""
+    try:
+        if not getattr(call, "tool_use_id", None):
+            return str(uuid.uuid4())
+        key = "|".join(str(part or "") for part in (
+            getattr(call, "platform", None), getattr(call, "hook_event", None), getattr(call, "session_id", None),
+            call.tool_use_id, getattr(call, "subject_hash", None), getattr(decision, "rule_id", None),
+            getattr(decision, "operation", None), getattr(decision, "action", None)))
+        return hashlib.sha256(key.encode("utf-8")).hexdigest()[:32]
+    except Exception:
+        return str(uuid.uuid4())
+
+
 def _row(decision, call) -> dict:
     return {
-        "event_id": str(uuid.uuid4()),
+        "event_id": _event_id(decision, call),
         "session_id": call.session_id,
         "prompt_id": call.prompt_id,
         "tool_use_id": call.tool_use_id,

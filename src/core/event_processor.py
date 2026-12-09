@@ -163,7 +163,8 @@ class EventProcessor:
         prompt_data = {
             "prompt_id": prompt_id or str(uuid.uuid4()),
             "session_id": session_id,
-            "uuid": event_uuid or str(uuid.uuid4()),  # Use original if available
+            # The transcript record's uuid, filled when the transcript is read (no hook sends it).
+            "uuid": event_uuid,
             "parent_uuid": parent_uuid,
             "prompt": prompt,
             "cwd": cwd,  # Pass cwd for project/session creation if needed

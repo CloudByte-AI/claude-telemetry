@@ -243,14 +243,78 @@ def _capture_cursor_before(raw: bytes, hook: str) -> None:
         pass
 
 
+_TOOL_USE_ID_FIELD = b'"tool_use_id":"'
+_DURATION_FIELD = b'"duration_ms":'
+_FIELD_STARTS = (b",", b"{")
+_PLAIN_ID_BYTES = frozenset(b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-")
+
+
+def _tool_timing_fields(raw: bytes):
+    """
+    (tool_use_id, duration_ms) of an after-tool payload, read with byte searches so the hook
+    imports nothing (a JSON parser costs every tool call tens of milliseconds).
+
+    Claude Code sends compact JSON whose last fields are `tool_use_id` then (after a failure's
+    `error` and `is_interrupt`) `duration_ms`. The fields are taken only when nothing but the
+    closing brace of the whole payload follows them without a bracket in between: a field of
+    a nested object (tool input or result) always has its object's closing bracket after it,
+    and inside a JSON string every quote is escaped, so `"name":` unescaped is a field name.
+    Any other shape gives None, and the call keeps the transcript's estimate.
+    """
+    body = raw.rstrip()
+    if not body.endswith(b"}"):
+        return None
+    id_at, ms_at = body.rfind(_TOOL_USE_ID_FIELD), body.rfind(_DURATION_FIELD)
+    if id_at <= 0 or ms_at <= 0:
+        return None
+    if body[id_at - 1:id_at] not in _FIELD_STARTS or body[ms_at - 1:ms_at] not in _FIELD_STARTS:
+        return None
+    tail = body[min(id_at, ms_at):-1]
+    if b"{" in tail or b"}" in tail or b"[" in tail or b"]" in tail:
+        return None
+    id_start = id_at + len(_TOOL_USE_ID_FIELD)
+    tool_use_id = body[id_start:body.find(b'"', id_start)]
+    if not 0 < len(tool_use_id) <= 200 or not set(tool_use_id) <= _PLAIN_ID_BYTES:
+        return None
+    ms_start = ms_at + len(_DURATION_FIELD)
+    ms_end = ms_start
+    while body[ms_end:ms_end + 1].isdigit():
+        ms_end += 1
+    if ms_end == ms_start or ms_end - ms_start > 15 or body[ms_end:ms_end + 1] not in (b",", b"}"):
+        return None
+    return tool_use_id.decode("ascii"), int(body[ms_start:ms_end])
+
+
+def _record_tool_timing(raw: bytes) -> None:
+    """The run time Claude Code measured for this call (`duration_ms`), queued for its TOOL row
+    (src/common/tool_facts.py): no database work, nothing but `os` imported. Never raises,
+    never prints."""
+    try:
+        fields = _tool_timing_fields(raw)
+        if fields is not None:
+            from src.common.tool_facts import put_timing
+            put_timing(*fields)
+    except Exception:
+        pass
+
+
 def _post_tool_use_failure() -> int:
     """
     Claude Code PostToolUseFailure (hooks/capture-hooks.json): a shell command that failed
-    can still have changed files, so its after-snapshot is taken here. Prints nothing,
-    exits 0.
+    can still have changed files, so its after-snapshot is taken here, and its measured run
+    time is queued. It also ran, so an asked-about call was approved: marked as for
+    PostToolUse (src/handlers/post_tool_use.py). Prints nothing, exits 0.
     """
-    _capture_edit(_read_stdin(), failed=True)
-    return 0
+    raw = _read_stdin()
+    _capture_edit(raw, failed=True)
+    _record_tool_timing(raw)
+    if _is_inactive() or not (_has_shown_asks() or _has_pending_approvals()):
+        return 0
+    try:
+        from src.handlers.post_tool_use import handle_post_tool_use
+    except Exception:
+        return 0
+    return handle_post_tool_use(raw)
 
 
 def _post_tool_use() -> int:
@@ -263,6 +327,7 @@ def _post_tool_use() -> int:
     """
     raw = _read_stdin()
     _capture_edit(raw)
+    _record_tool_timing(raw)
     if _is_inactive() or not (_has_shown_asks() or _has_pending_approvals()):
         return 0
     try:
