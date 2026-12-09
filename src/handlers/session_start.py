@@ -265,13 +265,6 @@ def handle_session_start():
         except Exception as e:
             logger.debug(f"Model access check failed (non-fatal): {e}")
 
-        # Store session_id to a temp file for Stop hook to read later
-        if session_id:
-            from src.common.paths import get_cloudbyte_dir
-            session_id_file = get_cloudbyte_dir() / "current_session_id.txt"
-            session_id_file.write_text(session_id)
-            logger.debug(f"Stored session_id to: {session_id_file}")
-
         # The session's row is created at its first activity (the first prompt or stored
         # turn), not here: a session where nothing happens leaves no row.
         result = ({"status": "success", "session_id": session_id} if session_id

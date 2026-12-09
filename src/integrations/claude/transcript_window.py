@@ -441,27 +441,3 @@ def tail_fields(path, keys=("entrypoint", "version"), max_bytes: int = 65536) ->
             break
     return found
 
-
-def apply_titles(session_id: str, events: List[Dict[str, Any]], conn=None) -> None:
-    """Store the latest ai-title / custom-title found in events (COALESCE keeps earlier ones)."""
-    ai_title = custom_title = None
-    for event in events:
-        if event.get("type") == "ai-title":
-            ai_title = event.get("aiTitle")
-        elif event.get("type") == "custom-title":
-            custom_title = event.get("customTitle")
-    if not (ai_title or custom_title):
-        return
-    try:
-        conn = conn or _connection()
-        conn.execute(
-            """UPDATE SESSION
-               SET ai_title     = COALESCE(?, ai_title),
-                   custom_title = COALESCE(?, custom_title)
-               WHERE session_id = ?""",
-            (ai_title, custom_title, session_id),
-        )
-        conn.commit()
-        logger.debug(f"Session titles updated - ai: {ai_title!r}, custom: {custom_title!r}")
-    except Exception as e:
-        logger.warning(f"Could not update session titles: {e}")
