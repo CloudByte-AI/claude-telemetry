@@ -33,8 +33,8 @@ Rules:
   - notes (kind "note") say where changes may be unseen or not this call's own: a background
     command (its changes land after the hook), a command the client says ran alongside another
     shell call in the same repo (shared_repo), a command that ends in a repo that was not
-    snapshotted, a repo
-    skipped for SKIP_SECONDS because its status was slow (over SLOW_SECONDS, SLOW_STRIKES
+    snapshotted, a repo the before-snapshot had no time left for (time_limit: BEFORE_TIME_LIMIT),
+    a repo skipped for SKIP_SECONDS because its status was slow (over SLOW_SECONDS, SLOW_STRIKES
     times in a row), timed out or listed too many changes. The note's `until` says when the
     repo is tried again. (Before 30 Nov 2026 the skip lasted the rest of the session and slow
     calls added up over the whole session: two slow statuses days apart switched shell capture
@@ -55,6 +55,13 @@ import time
 SHELL_TOOLS = frozenset({"Bash", "PowerShell"})
 SHELL_DIRNAME = "shell"
 STATUS_TIMEOUT = 3.0
+# The before-snapshot runs in the client's pre-tool hook, before the guardrails check and inside the
+# same hook timeout (10 s for Claude Code). A pre-tool hook that times out does not block: the call
+# runs unchecked. So the before-step stops after this long, whatever is left, and the check keeps
+# the rest. One second over STATUS_TIMEOUT: the first repo always gets its full status time (so a
+# hung repo is still recognised and skipped), later repos get what is left. Measured: 0.2-1.0 s
+# on an idle machine for the largest local repos, 1 to 3 repos in one call.
+BEFORE_TIME_LIMIT = STATUS_TIMEOUT + 1.0
 SLOW_SECONDS = 1.0                  # was 0.5; a status normally takes 0.2-0.35 s on Windows
 SLOW_STRIKES = 2                    # in a row: a status within SLOW_SECONDS clears them
 SKIP_SECONDS = 600                  # a slow, timed-out or oversized repo is skipped this long, then tried again
@@ -215,12 +222,13 @@ def parse_status(output: bytes):
     return entries, head
 
 
-def _status(root: str):
-    """(entries, head, seconds) or None when git cannot answer."""
+def _status(root: str, timeout: float | None = None):
+    """(entries, head, seconds), "timeout" past `timeout` (default STATUS_TIMEOUT), or None when
+    git cannot answer."""
     import subprocess
     started = time.perf_counter()
     try:
-        result = _git(root, "status", "--porcelain=v2", "-z", "-uall", "--branch")
+        result = _git(root, "status", "--porcelain=v2", "-z", "-uall", "--branch", timeout=timeout)
     except subprocess.TimeoutExpired:
         return "timeout"
     except OSError:
@@ -374,8 +382,9 @@ def take_before(payload: dict, client: str, profile, now: float):
             return "no_repo", []
         session_id = payload.get("session_id")
         notes, repos, outcomes, budget = [], [], [], [0]
+        deadline = time.monotonic() + BEFORE_TIME_LIMIT
         for root in roots:
-            outcome, repo_state = _before_repo(payload, client, profile, now, root, notes, budget)
+            outcome, repo_state = _before_repo(payload, client, profile, now, root, notes, budget, deadline)
             outcomes.append(outcome)
             if repo_state is not None:
                 repos.append(repo_state)
@@ -389,14 +398,27 @@ def take_before(payload: dict, client: str, profile, now: float):
         return "error", []
 
 
-def _before_repo(payload: dict, client: str, profile, now: float, root: str, notes: list, budget: list):
+def _before_repo(payload: dict, client: str, profile, now: float, root: str, notes: list, budget: list,
+                 deadline: float | None = None):
     """One repo's status and copies: (outcome, {root, head, entries, copies} or None). Notes are
-    appended to `notes`; budget[0] is the bytes copied so far in this call (MAX_COPY_TOTAL)."""
+    appended to `notes`; budget[0] is the bytes copied so far in this call (MAX_COPY_TOTAL);
+    `deadline` (time.monotonic) ends the before-step: a repo it cuts short gets no snapshot (a
+    partial one would credit its earlier changes to this call) and a time_limit note, and is not
+    counted as slow unless its status used its full STATUS_TIMEOUT."""
     session_id = payload.get("session_id")
     if _skipped(session_id, root, now):
         return "skipped", None
-    status = _status(root)
+    if deadline is None:
+        deadline = time.monotonic() + BEFORE_TIME_LIMIT
+    left = deadline - time.monotonic()
+    if left <= 0:
+        notes.append(_note(payload, client, now, "time_limit", root))
+        return "time_limit", None
+    status = _status(root, timeout=min(STATUS_TIMEOUT, left))
     if status == "timeout":
+        if left < STATUS_TIMEOUT:
+            notes.append(_note(payload, client, now, "time_limit", root))
+            return "time_limit", None
         until = _strike(session_id, root, now, force=True)
         notes.append(_note(payload, client, now, "slow_repo", root, until))
         return "slow", None
@@ -414,6 +436,9 @@ def _before_repo(payload: dict, client: str, profile, now: float, root: str, not
     from src.capture.edits import excluded
     copies = {}
     for path, entry in entries.items():
+        if time.monotonic() > deadline:
+            notes.append(_note(payload, client, now, "time_limit", root))
+            return "time_limit", None
         if entry[KIND] == "R-":
             continue                                      # a rename's old path: gone from the tree
         full = _full(root, path)
