@@ -30,8 +30,10 @@ Rules:
     marked git_operation; those lines are not the assistant's writing
   - binary files (a NUL in the first 8000 bytes, git's own test) get no lines; a file with a
     byte-order mark (UTF-8, UTF-16, UTF-32: Windows PowerShell 5.1 writes UTF-16) is text
-  - notes (kind "note") say where changes may be unseen: a background command (its changes
-    land after the hook), a command that ends in a repo that was not snapshotted, a repo
+  - notes (kind "note") say where changes may be unseen or not this call's own: a background
+    command (its changes land after the hook), a command the client says ran alongside another
+    shell call in the same repo (shared_repo), a command that ends in a repo that was not
+    snapshotted, a repo
     skipped for SKIP_SECONDS because its status was slow (over SLOW_SECONDS, SLOW_STRIKES
     times in a row), timed out or listed too many changes. The note's `until` says when the
     repo is tried again. (Before 30 Nov 2026 the skip lasted the rest of the session and slow
@@ -635,6 +637,11 @@ def take_after(payload: dict, client: str, profile, now: float, failed: bool = F
         result = payload.get("tool_response")
         if isinstance(result, dict) and result.get("backgroundTaskId"):
             notes.append(_note(payload, client, now, "background", repos[0]["root"]))
+        # The client saw another shell call change files in the same repo while this one ran
+        # (Claude Code: bashEditDiff.shared): some changes in these records may be that call's.
+        client_diff = result.get("bashEditDiff") if isinstance(result, dict) else None
+        if isinstance(client_diff, dict) and client_diff.get("shared") is True:
+            notes.append(_note(payload, client, now, "shared_repo", repos[0]["root"]))
         # The after-hook's cwd is where the command ended (a kept `cd` moves it: checked live
         # 24 Nov 2026). A repo there that was not snapshotted may hold unseen changes.
         end_root = find_repo(payload.get("cwd"))
