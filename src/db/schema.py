@@ -504,12 +504,14 @@ V5_TABLES_DDL = (
     )
     """,
     # Things that happen in a session but are not a turn: built-in commands, shell-mode
-    # input, compactions, API errors, hook-blocked prompts.
+    # input, compactions, API errors, hook-blocked prompts, shell commands a skill injects
+    # while it loads (details: the command with secrets masked, its hash and length).
     """
     CREATE TABLE IF NOT EXISTS SESSION_EVENT (
         event_id        TEXT PRIMARY KEY,
         session_id      TEXT NOT NULL,
-        event_type      TEXT NOT NULL,  -- local_command | shell_input | compaction | api_error | prompt_blocked
+        event_type      TEXT NOT NULL,  -- local_command | shell_input | compaction | api_error | prompt_blocked |
+                                        -- skill_shell_command
         name            TEXT,
         jsonl_prompt_id TEXT,           -- the running turn, when inside one
         details_json    TEXT,           -- small facts, never content

@@ -109,14 +109,8 @@ def _mask(text: str | None) -> str | None:
     if not text or not _MASK_EVIDENCE:
         return text
     try:
-        from src.security.config import ScanConfig
-        from src.security.masker import mask_text
-        from src.security.scanner import scan_text
-
-        result = scan_text(text, ScanConfig(categories={}))
-        if not result.findings:
-            return text
-        return mask_text(text, result.findings)
+        from src.common.secret_mask import mask_secrets
+        return mask_secrets(text)
     except Exception as exc:
         logger.debug(f"guardrails: evidence masking unavailable, storing as-is: {exc}")
         return text

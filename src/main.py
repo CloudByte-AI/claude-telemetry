@@ -401,6 +401,27 @@ def subagent_stop() -> None:
         logger.error(f"SubagentStop handling failed: {e}", exc_info=True)
 
 
+def skill_shell_command() -> None:
+    """
+    PreSkillShellCommand hook: a shell command a skill injects while it loads (no tool call in
+    the transcript). Records it (src/handlers/skill_shell_command.py); registered async in its
+    own hooks file, so it never blocks the command. Never raises.
+    """
+    setup_logging(log_to_file=True, log_to_console=False, log_dir=get_claude_logs_dir())
+    try:
+        from src.integrations.claude.hook_payloads import record as record_hook_payload
+        from src.handlers.skill_shell_command import handle_skill_shell_command
+        hook_data = _read_hook_payload()
+        record_hook_payload("PreSkillShellCommand", hook_data)
+        queued = handle_skill_shell_command(hook_data)
+        logger.info(f"PreSkillShellCommand: {hook_data.get('command_name')} {hook_data.get('tool_use_id')}"
+                    f"{'' if queued else ' (not recorded: no session id)'}")
+        from src.db.manager import close_db
+        close_db()
+    except Exception as e:
+        logger.error(f"PreSkillShellCommand handling failed: {e}", exc_info=True)
+
+
 def session_end() -> None:
     """
     SessionEnd hook - Called when a Claude session ends.
@@ -429,7 +450,7 @@ def main():
     """
     if len(sys.argv) < 2:
         print("Usage: python -m src.main <command>")
-        print("Commands: setup, session_start, user_prompt, stop, session_end, guardrails")
+        print("Commands: setup, session_start, user_prompt, stop, session_end, guardrails, security, health")
         sys.exit(1)
 
     command = sys.argv[1]
@@ -443,6 +464,10 @@ def main():
         from src.security.cli import main as security_cli
         sys.exit(security_cli(sys.argv[2:]))
 
+    if command == "health":
+        from src.common.plugin_health import cli as health_cli
+        sys.exit(health_cli(sys.argv[2:]))
+
     handlers = {
         "setup": setup,
         "session_start": session_start,
@@ -451,6 +476,7 @@ def main():
         "interrupt": interrupt,
         "stop_failure": stop_failure,
         "subagent_stop": subagent_stop,
+        "skill_shell_command": skill_shell_command,
         "session_end": session_end,
         "capture_sweep": capture_sweep,
     }

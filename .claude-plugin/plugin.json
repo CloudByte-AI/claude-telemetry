@@ -6,6 +6,7 @@
     "name": "CloudByte-AI"
   },
   "hooks": ["./hooks/model-hooks.json", "./hooks/capture-hooks.json", "./hooks/interrupt-hooks.json",
-            "./hooks/stop-failure-hooks.json", "./hooks/subagent-stop-hooks.json"],
+            "./hooks/stop-failure-hooks.json", "./hooks/subagent-stop-hooks.json",
+            "./hooks/skill-shell-hooks.json"],
   "skills": "./claude-skills/"
 }

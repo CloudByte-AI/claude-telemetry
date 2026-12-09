@@ -37,6 +37,10 @@ _ENDING_STOP_REASONS = frozenset({"end_turn", "stop_sequence", "max_tokens", "re
                                   "model_context_window_exceeded"})
 _DENIED_TEXT = "The user doesn't want to proceed with this tool use"
 _HOOK_COMMAND = re.compile(r"-m\s+(src\.(?:main|hook_entry|cursor\.main))((?:\s+[a-z_]+){0,2})")
+# A hook registered with a `statusMessage` is recorded with that message in place of its command
+# (measured, Claude Code 2.1.335). This plugin's status messages -> the command they stand for;
+# kept equal to the hooks files by a contract test.
+HOOK_STATUS_MESSAGES = {"CloudByte: checking guardrails...": "src.hook_entry claude"}
 _HOOK_OUTCOMES = {
     "hook_success": "success",
     "hook_non_blocking_error": "error",
@@ -60,7 +64,11 @@ def turn_input_id(session_id: str, jsonl_prompt_id: Optional[str], kind: str, te
 
 
 def hook_command_tag(command: str) -> Optional[str]:
-    """'src.main stop' for one of this plugin's hook commands, else None (never a path)."""
+    """'src.main stop' for one of this plugin's hook commands, or for the status message such a
+    hook is recorded with; else None (never a path)."""
+    status = HOOK_STATUS_MESSAGES.get((command or "").strip())
+    if status:
+        return status
     m = _HOOK_COMMAND.search(command or "")
     if not m:
         return None

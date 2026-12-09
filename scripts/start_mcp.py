@@ -66,6 +66,39 @@ PROBE_TIMEOUT_SECONDS = 15
 POLICY_BLOCK_ERRORS = (4551, 1260)      # App Control policy; blocked by group policy
 PARK_ATTEMPTS = 5
 _NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0     # CREATE_NO_WINDOW
+# Each start's outcome, for the plugin health report (src/common/plugin_health.py).
+STARTS_FILE_PARTS = (".cloudbyte", "package_repair", "mcp-starts.json")
+STARTS_KEPT = 20
+
+
+def _record_start(state: str, served_by: str, detail: str = "") -> None:
+    """Keep this start's outcome: the plugin Python's probe state (runs, missing, blocked,
+    broken, unknown, start_failed) and which Python serves (plugin or launcher). The last
+    STARTS_KEPT starts and a count per state. Off with CLOUDBYTE_MCP_START_RECORD_DISABLED.
+    Never raises; standard library only."""
+    if os.environ.get("CLOUDBYTE_MCP_START_RECORD_DISABLED", "").strip() in ("1", "true", "yes"):
+        return
+    try:
+        import json
+        path = Path.home().joinpath(*STARTS_FILE_PARTS)
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                data = {}
+        except (OSError, ValueError):
+            data = {}
+        entry = {"at": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "state": state, "served_by": served_by,
+                 "detail": detail[:300], "platform": sys.platform}
+        recent = [e for e in data.get("recent", []) if isinstance(e, dict)][-(STARTS_KEPT - 1):] + [entry]
+        counts = data.get("counts") if isinstance(data.get("counts"), dict) else {}
+        counts[state] = int(counts.get(state, 0) or 0) + 1
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+        temporary.write_text(json.dumps({"last": entry, "recent": recent, "counts": counts}, indent=1),
+                             encoding="utf-8")
+        os.replace(temporary, path)
+    except Exception:
+        pass
 
 
 def _probe(python: Path) -> tuple[str, str]:
@@ -166,6 +199,7 @@ def _start_signed_python_check(trigger: str, launcher_blocked: bool = False,
 def main() -> None:
     python = _venv_python()
     state, detail = _probe(python) if python.exists() else ("missing", "")
+    _record_start(state, "plugin" if state == "runs" else "launcher", detail)
 
     if state == "runs":
         try:
@@ -191,6 +225,7 @@ def main() -> None:
             print(f"CloudByte: the plugin's Python could not start ({exc}); "
                   "running the observation server in the launcher's Python.", file=sys.stderr)
             blocked = getattr(exc, "winerror", None) in POLICY_BLOCK_ERRORS
+            _record_start("start_failed", "launcher", str(exc))
             _start_signed_python_check("mcp_blocked", launcher_blocked=blocked)
     elif state == "missing":
         _start_signed_python_check("mcp_recheck", delay=RECHECK_DELAY_SECONDS, until_environment=True)

@@ -41,6 +41,7 @@ HANDLER_MODULES = {
     "hook_payload": "src.common.hook_payload_log",
     "tool_timing": "src.common.tool_facts",
     "agent_stop": "src.common.agent_facts",
+    "session_event": "src.common.session_events",
 }
 _HANDLERS = {}
 
