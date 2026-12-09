@@ -15,10 +15,15 @@ guardrails code cannot be imported (_check_failed).
 before the check; it prints nothing and cannot change the answer.
 
 `claude post_tool_use` is the post-execution hook: it records what a tool call
-changed in files (src/capture/), opens the window of a remembered approval once
-an asked-about tool has run (approvals.py), and never fails closed, since it
-decides nothing. `claude post_tool_use_failure` records what a failed shell call
-changed (hooks/capture-hooks.json).
+changed in files (src/capture/), taints the session when the call brought
+untrusted content in (src/provguard/post_tool.py), opens the window of a
+remembered approval once an asked-about tool has run (approvals.py), and never
+fails closed, since it decides nothing. `claude post_tool_use_failure` records
+what a failed shell call changed, and taints too (hooks/capture-hooks.json).
+
+The injection defence (src/provguard/) is on by default, in observe, so it is
+always active; src/provguard/fastpath.py answers the usual case (an untainted
+session, a call that cannot taint) with nothing imported but the module itself.
 
 `claude model_switch | model_switched | agent_model` are the model-access hooks
 (hooks/model-hooks.json, src/handlers/model_access.py). They fail open: a
@@ -87,7 +92,73 @@ _CHECK_FAILED = {
 }
 
 
+_PROVGUARD_KILL_SWITCH_ENV = "CLOUDBYTE_PROVGUARD_DISABLED"
+_PROVGUARD_PROFILE = (".cloudbyte", "provguard", "profile.yaml")
+
+
+def _provguard_profile_path() -> str:
+    return os.path.join(os.path.expanduser("~"), *_PROVGUARD_PROFILE)
+
+
+def _provguard_inactive() -> bool:
+    """
+    True when provguard cannot have an opinion. A profile that cannot be loaded
+    (even the config import failing) counts as inactive: provguard cannot
+    decide, so Guardrails decides alone, and with Guardrails off too the hook
+    has no opinion.
+    """
+    if os.environ.get(_PROVGUARD_KILL_SWITCH_ENV, "").strip().lower() in _TRUTHY:
+        return True
+    target = _provguard_profile_path()
+    if not os.path.exists(target):
+        return False  # The shipped profile observes by default.
+    try:
+        from src.provguard.config import load_profile
+        return load_profile().mode == "off"
+    except Exception:
+        return True
+
+
+def _provguard_enforcing() -> bool:
+    """
+    Whether provguard's profile is in enforce: only then may a failure to load
+    the hook code fail closed when Guardrails is off. Without the config code
+    the profile's `mode:` line is read directly. Never raises.
+    """
+    if os.environ.get(_PROVGUARD_KILL_SWITCH_ENV, "").strip().lower() in _TRUTHY:
+        return False
+    target = _provguard_profile_path()
+    if not os.path.exists(target):
+        return False  # The shipped profile observes.
+    try:
+        from src.provguard.config import load_profile
+        return load_profile().mode == "enforce"
+    except Exception:
+        pass
+    try:
+        import re
+        with open(target, encoding="utf-8-sig") as handle:
+            text = handle.read(1_000_000)
+        return re.search(r"(?m)^mode:[ \t]*['\"]?enforce['\"]?[ \t]*(?:#.*)?$", text) is not None
+    except Exception:
+        return False    # unreadable: the config would fall back to observe too
+
+
+def _provguard_skips(raw, platform: str) -> bool:
+    """Whether provguard certainly has no opinion on this PreToolUse (fastpath.pre_tool_skip,
+    stdlib only). Never raises; False when it cannot tell."""
+    try:
+        from src.provguard.fastpath import pre_tool_skip
+        return pre_tool_skip(raw, platform)
+    except Exception:
+        return False
+
+
 def _is_inactive() -> bool:
+    return _guardrails_inactive() and _provguard_inactive()
+
+
+def _guardrails_inactive() -> bool:
     """
     True when guardrails cannot possibly have an opinion, decided using nothing
     but `os`. The feature ships disabled (no profile), so this is the usual path
@@ -131,12 +202,20 @@ def main(argv: list[str]) -> int:
         raw = _read_stdin()
         _capture_shell_before(raw)
 
-    # Cursor preToolUse (file tools) and beforeShellExecution: the same, for Cursor.
-    if platform == "cursor" and len(argv) > 1 and argv[1] in _CURSOR_CAPTURE_HOOKS:
+    # Cursor: the input is read once here too, for the injection defence's fast
+    # path; preToolUse (file tools) and beforeShellExecution also take their
+    # before-snapshot, as for Claude Code.
+    if platform == "cursor":
         raw = _read_stdin()
-        _capture_cursor_before(raw, argv[1])
+        if len(argv) > 1 and argv[1] in _CURSOR_CAPTURE_HOOKS:
+            _capture_cursor_before(raw, argv[1])
 
-    if _is_inactive():
+    # With Guardrails off, the injection defence decides alone, and on almost
+    # every call it certainly has no opinion (src/provguard/fastpath.py): then
+    # nothing else is imported.
+    if _guardrails_inactive() and (_provguard_skips(raw, platform) or _provguard_inactive()):
+        if raw is None:
+            _drain_stdin()
         print(_NO_OPINION[platform])
         return 0
 
@@ -147,6 +226,15 @@ def main(argv: list[str]) -> int:
             from src.common.install_owner import CURSOR, foreign_owner, stand_down_notice
             from src.cursor.handlers.guardrails import dispatch
     except Exception as exc:
+        if _guardrails_inactive() and not _provguard_inactive() and not _provguard_enforcing():
+            # Only provguard is on, and it only observes: observe never prints
+            # an ask or a deny, not even when its code cannot load.
+            if raw is None:
+                _drain_stdin()
+            print(f"CloudByte injection defence: could not load the hook code, so this call "
+                  f"was not observed ({exc!r})", file=sys.stderr)
+            print(_NO_OPINION[platform])
+            return 0
         return _check_failed(platform, exc)
 
     if platform == "claude":
@@ -249,8 +337,36 @@ def _post_tool_use_failure() -> int:
     can still have changed files, so its after-snapshot is taken here. Prints nothing,
     exits 0.
     """
-    _capture_edit(_read_stdin(), failed=True)
+    raw = _read_stdin()
+    _capture_edit(raw, failed=True)
+    _provenance_post(raw, failed=True)
     return 0
+
+
+def _provenance_post(raw: bytes, failed: bool = False) -> None:
+    """
+    The injection defence's ingress tracking (src/provguard/post_tool.py): taint the
+    session when this call brought untrusted content in. Only a call that could
+    (fastpath.post_may_taint, stdlib only) loads that code; the rest at most run the
+    state store's daily sweep. Never raises.
+    """
+    try:
+        from src.provguard import fastpath
+        if not fastpath.post_may_taint(raw):
+            if not fastpath.disabled() and fastpath.sweep_due():
+                from src.provguard.state import StateStore
+                StateStore().maintain()
+            return
+    except Exception:
+        pass
+    try:
+        import json
+        from src.provguard.post_tool import handle_raw
+        output = handle_raw(raw, failed=failed)
+        if output:
+            print(json.dumps(output))
+    except Exception as exc:
+        print(f"CloudByte injection defence: ingress tracking failed ({exc!r})", file=sys.stderr)
 
 
 def _post_tool_use() -> int:
@@ -263,7 +379,10 @@ def _post_tool_use() -> int:
     """
     raw = _read_stdin()
     _capture_edit(raw)
-    if _is_inactive() or not (_has_shown_asks() or _has_pending_approvals()):
+    _provenance_post(raw)
+    # The two directory listings first: _is_inactive() may read the injection
+    # defence profile, and there is almost never a shown ask or a pending approval.
+    if not (_has_shown_asks() or _has_pending_approvals()) or _is_inactive():
         return 0
     try:
         from src.handlers.post_tool_use import handle_post_tool_use
@@ -279,7 +398,7 @@ def _model_hook(command: str) -> int:
     closed, and a PreModelSwitch hook that errors or hangs would block the switch.
     """
     neutral = _MODEL_HOOKS[command]
-    if not _is_inactive():
+    if not _guardrails_inactive():
         try:
             from src.handlers.model_access import HANDLERS
         except Exception as exc:

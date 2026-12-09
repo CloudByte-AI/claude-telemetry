@@ -197,6 +197,17 @@ def handle_before_submit_prompt() -> None:
 
     try:
         hook_data = read_stdin_json()
+        _provenance_text = repair_text(hook_data.get("prompt")) or ""
+        try:
+            from src.provguard.prompt import handle_prompt as _provenance_prompt
+            _provenance_output = _provenance_prompt(hook_data, _provenance_text, platform="cursor")
+        except Exception as exc:
+            logger.warning(f"Prompt provenance unavailable; other security checks continue: {exc}")
+            _provenance_output = ({"continue": False, "user_message": "CloudByte injection defence: command consumed; check unavailable."}
+                                  if _provenance_text in ("#cloudbyte-clear", "#cloudbyte-status") else None)
+        if _provenance_output is not None:
+            print(json.dumps(_provenance_output))
+            return
         logger.info(f"beforeSubmitPrompt full payload: {json.dumps(hook_data, default=str)}")
         debug(f"payload keys: {list(hook_data.keys())}")
 

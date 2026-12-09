@@ -344,6 +344,84 @@ Installer and uninstaller options are documented in the comment header of each s
 
 ---
 
+## Injection defence
+
+Injection defence tracks untrusted content in each coding session, independently
+of Guardrails. It ships in `observe` mode: rules record what would have been
+blocked or asked first, while preserving the normal permission flow. It reads
+local files and uses the existing local audit spool.
+
+The managed profile is `~/.cloudbyte/provguard/profile.yaml`. Copy
+`src/provguard/profiles/default.yaml` there to customize it. Set `mode` to `off`,
+`observe` or `enforce`; an invalid profile falls back to the shipped observe
+rules and logs an error. `CLOUDBYTE_PROVGUARD_DISABLED=1` switches the module off.
+The Guardrails switch does not switch injection defence off.
+
+**Centrally managed profile.** An organisation's policy tool may write this file
+for you. It then carries the ownership marker `ui_managed: {by: <manager>}` (block
+or flow style), which the loader accepts in exactly that shape and which never
+affects a decision. Every other key stays strict. The profile's fingerprint (the
+`profile_hash` on each event) is the Guardrails one: `ui_` keys left out, then
+`json.dumps(sort_keys=True)`, sha256, first 16 hex characters. A central tool can
+compute the same value for the file it rendered.
+
+Unlisted MCP results, web results, external file reads, network downloads, and
+tagged pastes with high detector findings taint a session. A server named in the
+merged Guardrails `mcp_allowlist` does not taint it. Detector findings warn;
+blocking comes from taint rules in enforce mode.
+
+**Redaction (`detector.strip_lines`, off by default).** In any mode except `off`,
+when untrusted output has a high-severity finding, Claude Code's PostToolUse
+returns `updatedToolOutput`, a copy of the output in its original shape (every
+string inside a dict or list redacted). In that copy:
+
+- each line that carries an injection pattern is replaced by
+  `[injection defence removed a line: <rule>]`;
+- a hidden HTML comment goes whole, with every line it touches;
+- invisible tag and zero-width characters are deleted.
+
+Removal is whole-line on purpose: dropping only "ignore previous instructions"
+would leave the rest of the attack in place. Each redaction is recorded as a
+`content.redacted` event. Trusted channels (workspace reads, local shell output,
+allowlisted MCP servers) are never redacted. A failed call
+(`PostToolUseFailure`) cannot have its output replaced, so it gets the warning
+instead, even with `warn: false`. Redaction covers the first 400,000 characters
+of a tool output's strings; the rest is kept unchanged.
+
+Enter exactly `#cloudbyte-status` to inspect the session or `#cloudbyte-clear`
+to lift its taint. Both commands are consumed before prompt storage and model
+submission. Compaction and resume retain the session's taint; subagents share
+the session state. Session files are kept under `~/.cloudbyte/provguard/sessions/`.
+
+The script-run rule `pg.exec` has `enforce: false`, including in enforce mode,
+until its observed impact is reviewed. Command matching is a policy check;
+it does not provide an operating-system network sandbox.
+
+**Cursor.** The session is Cursor's `conversation_id` in every hook.
+
+- **Gate.** `beforeShellExecution`, `beforeMCPExecution`, `beforeReadFile` and
+  `preToolUse` (Write, StrReplace, EditNotebook, Delete) are decided together
+  with Guardrails. Cursor shows no approval prompt, so in enforce a rule's `ask`
+  becomes `deny`. In observe nothing is blocked.
+- **Taint.** `postToolUse` and `postToolUseFailure` taint the conversation and
+  add the warning to `additional_context`, after the observation reminder.
+- **Commands.** `#cloudbyte-clear` and `#cloudbyte-status` work in
+  `beforeSubmitPrompt`; the prompt is stopped (`continue: false`) and the answer
+  shown as the user message.
+
+Limits on Cursor:
+
+- Cursor cannot replace a tool's output, so with `strip_lines` on it gets the
+  warning only.
+- Its `postToolUse` names an MCP tool (`MCP:<tool>`) but not its server, so the
+  MCP allowlist cannot exempt a server there: every MCP result taints.
+- WebFetch and WebSearch are not registered on `preToolUse`, so `pg.fetch` and
+  `pg.search` are not enforced on Cursor.
+- Cursor's Read output carries the file's size, not its content, so the
+  detector cannot scan it; the taint still applies.
+
+---
+
 ## License
 
 Apache 2.0 © [CloudByte-AI](https://github.com/CloudByte-AI)

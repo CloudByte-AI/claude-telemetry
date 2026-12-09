@@ -88,6 +88,36 @@ def write_tool_row(hook_data: dict, output_json: str | None, keep_existing: bool
     })
 
 
+def provenance_context(hook_data: dict, failed: bool = False, record: bool = True) -> str | None:
+    """
+    The injection defence's ingress step (src/provguard/post_tool.py) for a
+    Cursor tool call: taints the conversation when the call brought untrusted
+    content in, and returns the warning for `additional_context`, or None.
+    Only a call that could taint (fastpath.cursor_payload_may_taint, stdlib
+    only) loads that code. Never raises; independent of the TOOL row write.
+    """
+    try:
+        from src.provguard import fastpath
+        if not fastpath.cursor_payload_may_taint(hook_data):
+            if not fastpath.disabled() and fastpath.sweep_due():
+                from src.provguard.state import StateStore
+                StateStore().maintain()
+            return None
+        from src.provguard.post_tool import handle_cursor
+        return handle_cursor(hook_data, failed=failed, record=record)
+    except Exception as e:
+        logger.warning(f"Injection defence ingress tracking failed: {e}")
+        return None
+
+
+def merge_context(output: dict, context: str | None) -> dict:
+    """`output` with `context` added to its additional_context (after any already there)."""
+    if not context:
+        return output
+    existing = output.get("additional_context")
+    return {**output, "additional_context": f"{existing}\n\n{context}" if existing else context}
+
+
 def handle_post_tool_use() -> None:
     """Handle Cursor's postToolUse hook: persist a TOOL row and inject OBS reminder."""
     debug("postToolUse handler triggered")
@@ -95,9 +125,12 @@ def handle_post_tool_use() -> None:
     logger.info("=== Cursor PostToolUse Handler ===")
 
     output: dict = {}
+    provenance: str | None = None
 
     try:
         hook_data = read_stdin_json()
+        # First, and on its own: the taint must not depend on the TOOL row write.
+        provenance = provenance_context(hook_data)
         logger.info(f"postToolUse full payload: {json.dumps(hook_data, default=str)}")
         debug(f"payload keys: {list(hook_data.keys())}")
 
@@ -127,4 +160,4 @@ def handle_post_tool_use() -> None:
         debug(f"ERROR - {e}")
         logger.error(f"Error in Cursor PostToolUse handler: {e}", exc_info=True)
 
-    print(json.dumps(output))
+    print(json.dumps(merge_context(output, provenance)))
