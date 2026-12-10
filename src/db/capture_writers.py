@@ -56,12 +56,6 @@ def _scalar(value: Any) -> Any:
     return value if value is None or isinstance(value, (str, int, float, bytes)) else None
 
 
-def _ensure_columns(cur: sqlite3.Cursor) -> None:
-    """The v5 tables and columns, for a database an older copy stamped v5 before they existed."""
-    from src.db.schema import ensure_v5_schema
-    ensure_v5_schema(cur)
-
-
 # -- sessions and prompts ---------------------------------------------------------------
 
 def ensure_session(cur: sqlite3.Cursor, session_id: str, cwd: Optional[str], transcript_path: Optional[str],
@@ -206,6 +200,48 @@ def replace_response(cur: sqlite3.Cursor, row: Dict[str, Any]) -> bool:
                 (row["message_id"], row["prompt_id"], old[0]))
     cur.execute("DELETE FROM RESPONSE WHERE message_id = ?", (old[0],))
     return True
+
+
+# Tables whose rows belong to a prompt that ran. A prompt row any of them refers to is never
+# removed as a blocked prompt.
+_PROMPT_CHILDREN = ("RESPONSE", "TOOL", "THINKING", "IO_TOKENS", "ASSISTANT_MESSAGE", "MODEL_REQUEST",
+                    "TURN_INPUT", "AGENT_RUN", "HOOK_OBSERVATION")
+BLOCKED_PROMPT_SECONDS = 60
+
+
+def _instant(value: Any) -> Optional[float]:
+    """Seconds since the epoch of an ISO time with an offset or a Z; None otherwise."""
+    from datetime import datetime
+    try:
+        stamp = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except (TypeError, ValueError):
+        return None
+    return stamp.timestamp() if stamp.tzinfo is not None else None
+
+
+def drop_blocked_prompt(cur: sqlite3.Cursor, session_id: str, text: str, notice_time: str,
+                        running_turn: Optional[str] = None) -> int:
+    """Remove the prompt row our UserPromptSubmit hook stored for a prompt another hook then
+    blocked (the two hooks run side by side, so ours cannot see the block): the session's row
+    with exactly this text, stored within BLOCKED_PROMPT_SECONDS before Claude Code's block
+    notice, that never ran (no row of _PROMPT_CHILDREN refers to it) and is not the turn that
+    was running. Returns how many rows were removed."""
+    notice = _instant(notice_time)
+    if notice is None or not text:
+        return 0
+    tables = {r[0] for r in cur.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+    removed = 0
+    for prompt_id, jsonl, stamp in cur.execute(
+            "SELECT prompt_id, jsonl_prompt_id, timestamp FROM USER_PROMPT WHERE session_id = ? AND prompt = ?",
+            (session_id, text)).fetchall():
+        stored = _instant(stamp)
+        if (jsonl and jsonl == running_turn) or stored is None or not 0 <= notice - stored <= BLOCKED_PROMPT_SECONDS:
+            continue
+        if any(cur.execute(f"SELECT 1 FROM {table} WHERE prompt_id = ? LIMIT 1", (prompt_id,)).fetchone()
+               for table in _PROMPT_CHILDREN if table in tables):
+            continue
+        removed += cur.execute("DELETE FROM USER_PROMPT WHERE prompt_id = ?", (prompt_id,)).rowcount
+    return removed
 
 
 def stored_final_texts(cur: sqlite3.Cursor, session_id: str) -> Dict[str, str]:

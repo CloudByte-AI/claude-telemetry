@@ -612,11 +612,6 @@ V5_ADDED_COLUMNS = (
     # The record_observation tool call an observation came from: one observation per call,
     # whichever read saves it. NULL on rows from before, and from clients that give no id.
     ("HOOK_OBSERVATION", "tool_use_id", "TEXT"),
-    # Reasoning output reported apart from output_tokens (OpenAI-style clients); NULL for a
-    # client that counts it inside output_tokens (Claude Code).
-    ("MODEL_REQUEST", "reasoning_tokens", "INTEGER"),
-    ("AGENT_RUN", "reasoning_tokens", "INTEGER"),
-    ("AGENT_RUN", "end_source", "TEXT"),
 )
 
 V5_INDEXES = (

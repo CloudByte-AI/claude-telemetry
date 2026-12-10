@@ -35,7 +35,7 @@ from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
 from src.integrations.claude import message_kinds as kinds
 from src.integrations.claude.session_model import (
-    Agent, AgentRun, AssistantMsg, HookRun, SessionEvent, SessionModel, ToolCall, Turn,
+    Agent, AgentRun, AssistantMsg, BlockedPrompt, HookRun, SessionEvent, SessionModel, ToolCall, Turn,
     TurnInput,
 )
 
@@ -67,6 +67,20 @@ _RECORD_FIELDS: Dict[str, Tuple[type, ...]] = {
 _MESSAGE_FIELDS: Dict[str, Tuple[type, ...]] = {
     "id": (str,), "model": (str,), "role": (str,), "stop_reason": (str,), "usage": (dict,), "content": (str, list),
 }
+
+
+_ORIGINAL_PROMPT = "\n\nOriginal prompt: "
+# A turn opened by a blocked prompt's text counts as that prompt only this close before the notice.
+_BLOCKED_OPENER_SECONDS = 60
+
+
+def _quoted_prompt(content: Any) -> Optional[str]:
+    """The prompt a UserPromptSubmit hook blocked, as Claude Code's notice quotes it
+    ("UserPromptSubmit operation blocked by hook:\\n<reason>\\n\\nOriginal prompt: <prompt>").
+    None when the notice quotes none."""
+    if not isinstance(content, str) or _ORIGINAL_PROMPT not in content:
+        return None
+    return content.split(_ORIGINAL_PROMPT, 1)[1]
 
 
 def _fits(value: Any, allowed: Tuple[type, ...]) -> bool:
@@ -493,13 +507,15 @@ class _Builder:
             ending = rec.get("promptSubmitEnding") if isinstance(rec.get("promptSubmitEnding"), dict) else {}
             inner = ending.get("ending") if isinstance(ending.get("ending"), dict) else {}
             if inner.get("kind") == "blocked_by_hook":
-                # The blocked prompt's own record, when Claude Code wrote one, is this record's
-                # parent: that turn never ran and must never become a prompt row.
-                parent = self.by_uuid.get(rec.get("parentUuid") or "") or {}
-                blocked_pid = parent.get("promptId") if parent.get("type") == "user" else None
-                if blocked_pid and blocked_pid in self.model.turns:
-                    self.model.turns[blocked_pid].blocked = True
-                self.add_event(uid, "prompt_blocked", None, blocked_pid, {}, ts)
+                # Claude Code writes no record of the prompt itself (and this record's parent is
+                # whatever came before: often the running turn's last tool result), so the
+                # quoted prompt is the only trace: what our own hook stored for it is removed
+                # at ingest, and a turn opened by that text is marked blocked (mark_blocked_turns).
+                quoted = _quoted_prompt(rec.get("content"))
+                if quoted is not None:
+                    self.model.blocked.append(BlockedPrompt(text=quoted, running_pid=running_pid,
+                                                            timestamp=ts if isinstance(ts, str) else ""))
+                self.add_event(uid, "prompt_blocked", None, None, {}, ts)
         elif sub == "stop_hook_summary":
             for i, info in enumerate(rec.get("hookInfos") or []):
                 if not isinstance(info, dict):
@@ -573,6 +589,21 @@ class _Builder:
             if own is not None and at >= 0 and starts[at][0] > own:
                 msg.jsonl_prompt_id = starts[at][1]
 
+    def mark_blocked_turns(self) -> None:
+        """A turn whose opener is a blocked prompt (its quoted text, written shortly before the
+        notice) and that never ran is blocked: it never becomes a prompt row. Claude Code has
+        not been seen writing such a record; this keeps a version that does from storing it."""
+        for blocked in self.model.blocked:
+            quoted = kinds.clean_prompt_text(blocked.text)
+            at = _parse_ms(blocked.timestamp)
+            for turn in self.model.turns.values():
+                opened = _parse_ms((turn.opener or {}).get("timestamp"))
+                if (turn.opener is None or turn.messages or at is None or opened is None
+                        or not 0 <= at - opened <= _BLOCKED_OPENER_SECONDS * 1000):
+                    continue
+                if kinds.clean_prompt_text(kinds.record_text(turn.opener)) == quoted:
+                    turn.blocked = True
+
     def link(self) -> None:
         self.place_agent_requests()
         for msg in sorted(self.model.messages.values(), key=lambda m: m.order):
@@ -641,6 +672,7 @@ class _Builder:
                 if run is not None:
                     run.tool_use_ids.append(tool.tool_use_id)
 
+        self.mark_blocked_turns()      # after every message is on its turn: a turn that ran is never blocked
         self.close_turns()
         self.assign_roles()
         self.finish_agents()

@@ -492,10 +492,33 @@ class _Ingest:
                 return _ist(turn.timestamp)
         return get_now_ist_iso()
 
+    def drop_blocked(self) -> int:
+        """Remove what our own UserPromptSubmit hook stored for a prompt another hook blocked
+        (the hooks run side by side, so ours cannot see the block; Claude Code's notice in the
+        transcript quotes the prompt): a message sent mid-turn (its TURN_INPUT, by the id our
+        hook gave it) or a whole prompt (capture_writers.drop_blocked_prompt). Returns how
+        many rows were removed."""
+        from src.integrations.claude.transcript_parser import turn_input_id
+        removed = 0
+        for blocked in self.model.blocked:
+            kind = kinds.classify_hook_prompt(blocked.text)
+            if blocked.running_pid:
+                input_kind = kinds.MID_TURN_MESSAGE if kind.kind in kinds.HUMAN_OPENER_KINDS else kind.kind
+                input_id = turn_input_id(self.session_id, blocked.running_pid, input_kind, kind.text or blocked.text)
+                removed += self.cur.execute("DELETE FROM TURN_INPUT WHERE input_id = ? AND source = 'hook'",
+                                            (input_id,)).rowcount
+            removed += w.drop_blocked_prompt(self.cur, self.session_id, fix_text(kind.text), blocked.timestamp,
+                                             running_turn=blocked.running_pid)
+        if removed:
+            logger.info(f"Removed {removed} row(s) stored for a prompt another hook blocked")
+        return removed
+
     def run(self) -> IngestResult:
+        removed = self.drop_blocked()
         if not self.has_activity():
+            if removed:
+                self.conn.commit()
             return self.result
-        w._ensure_columns(self.cur)
         cwd = self.cwd or self.opener_cwd()
         from src.common.prompt_identity import CLAUDE_CODE
         from src.integrations.claude.extractor import extract_project_info

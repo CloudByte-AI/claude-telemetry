@@ -195,6 +195,15 @@ class HookRun:
 
 
 @dataclass
+class BlockedPrompt:
+    """A prompt a UserPromptSubmit hook blocked, as Claude Code's notice quotes it. Claude Code
+    writes no record of the prompt itself, so this is the only trace of it in the transcript."""
+    text: str
+    running_pid: Optional[str]      # the main turn current then (a message sent mid-turn joins it)
+    timestamp: str
+
+
+@dataclass
 class SessionModel:
     """What one read of a transcript (and its subagent files) contains."""
     turns: Dict[str, Turn] = field(default_factory=dict)
@@ -215,6 +224,7 @@ class SessionModel:
     # one, so the rest of the session is still stored. {field: how many records}.
     skipped_records: int = 0
     unexpected_fields: Dict[str, int] = field(default_factory=dict)
+    blocked: List[BlockedPrompt] = field(default_factory=list)
 
     def turns_in_order(self) -> List[Turn]:
         return sorted(self.turns.values(), key=lambda t: t.order)
