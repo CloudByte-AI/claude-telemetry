@@ -297,6 +297,16 @@ def _store_turn_input(session_id: str, turn_prompt_id: str, row: str, kind, text
 # Main handler
 # ---------------------------------------------------------------------------
 
+def _set_system_message(answer: dict, guardrails_warning, attachment_note) -> None:
+    """The notices for the user, not Claude's context: guardrails not ready, attached files
+    left unchecked."""
+    lines = [f"Guardrails: {guardrails_warning}"] if guardrails_warning else []
+    if attachment_note:
+        lines.append(attachment_note)
+    if lines:
+        answer["systemMessage"] = "\n".join(lines)
+
+
 def handle_user_prompt():
     """
     Handle the UserPromptSubmit hook.
@@ -553,6 +563,24 @@ def handle_user_prompt():
             # Scan failure must never block the user - log and continue
             logger.warning(f"Security scan error (non-fatal, prompt proceeding): {_sec_err}")
 
+        # -- Files the prompt attaches (`@path`) --------------------------------
+        # Claude Code reads and sends them after this hook allows the prompt, with no tool
+        # call: a secret in one, or a guardrails read rule against it, blocks the prompt here
+        # (src/handlers/prompt_attachments.py). Never blocks on its own failure.
+        _attachment_note = None
+        if not is_system_turn and checked_text and "@" in checked_text:
+            from src.handlers.prompt_attachments import check_prompt as check_attachments
+            _attached = check_attachments(hook_data, checked_text, session_id=session_id, prompt_id=turn_prompt_id,
+                                          cwd=cwd, project_dir=os.environ.get("CLAUDE_PROJECT_DIR"), logger=logger)
+            if _attached is not None and _attached.verdict.block:
+                logger.info(f"Prompt blocked: {len(_attached.verdict.blocked)} attached file check(s) failed")
+                print(json.dumps({"decision": "block", "reason": _attached.verdict.block_text()}))
+                sys.stdout.flush()
+                _attached.notify()
+                return
+            if _attached is not None:
+                _attachment_note = _attached.verdict.note_text()
+
         # -- Model access: block the prompt while a blocked model is in use --
         # Before the prompt is stored: a blocked prompt never ran. Fails open.
         try:
@@ -572,8 +600,7 @@ def handle_user_prompt():
             "prompt_id": None,
             "hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": OBS_REMINDER},
         }
-        if _guardrails_warning:
-            _accepted["systemMessage"] = f"Guardrails: {_guardrails_warning}"
+        _set_system_message(_accepted, _guardrails_warning, _attachment_note)
 
         # -- A prompt id that already has a row ------------------------------
         # The same text is the same prompt delivered again (a second copy of the plugin on
@@ -625,8 +652,7 @@ def handle_user_prompt():
                     "additionalContext": OBS_REMINDER,
                 },
             }
-            if _guardrails_warning:
-                _deferred["systemMessage"] = f"Guardrails: {_guardrails_warning}"
+            _set_system_message(_deferred, _guardrails_warning, _attachment_note)
             print(json.dumps(_deferred))
             return
 
@@ -676,8 +702,7 @@ def handle_user_prompt():
         }
         # Shown to the user, not added to Claude's context: the developer must
         # act on it, not the model.
-        if _guardrails_warning:
-            output_data["systemMessage"] = f"Guardrails: {_guardrails_warning}"
+        _set_system_message(output_data, _guardrails_warning, _attachment_note)
         print(json.dumps(output_data))
         logger.info("✓ OBS reminder successfully output to Claude Code")
         logger.info("=" * 60)

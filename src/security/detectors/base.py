@@ -70,6 +70,9 @@ class Finding:
     # detector. Its `category` is then the pattern's custom category, or
     # "Custom" when it has none.
     custom: bool = False
+    # The file this finding is in, as the prompt named it, when it was found in a file the
+    # prompt attaches (src/security/attachments.py); None for the prompt's own text.
+    attachment: str | None = None
 
 
 @dataclass
