@@ -172,6 +172,8 @@ class _Builder:
         self.context_pid: Dict[int, Optional[str]] = {}     # record order -> turn current there
         self.first_stamped: Dict[str, str] = {}             # prompt id -> earliest record time carrying it
         self.main_turn_ids: Set[str] = set()                # prompt ids the main conversation carries
+        self.stop_summary_runs: Dict[Tuple[Any, str], str] = {}   # (toolUseID, command) -> run id
+        self.stop_attachment_runs: Set[Tuple[Any, str]] = set()
         self.local_command_records: List[Dict[str, Any]] = []
         self.workflow_launches: Dict[str, ToolCall] = {}   # workflow run id -> its launching call
         self.saw_system_local_command = False
@@ -269,6 +271,7 @@ class _Builder:
                 # rest of the session is still read (a failed read saves no position, so it
                 # would fail again at every later read).
                 self.model.skipped_records += 1
+        self.drop_duplicate_stop_runs()
 
         if not self.saw_system_local_command:
             for rec, cls in self.local_command_records:
@@ -481,6 +484,15 @@ class _Builder:
                     run_id=rec["uuid"], hook_event=att.get("hookEvent"), hook_command=tag,
                     outcome=_HOOK_OUTCOMES[att_type], duration_ms=_int(att.get("durationMs")),
                     timestamp=rec.get("timestamp"))
+                if att.get("hookEvent") == "Stop" and isinstance(att.get("toolUseID"), str):
+                    self.stop_attachment_runs.add((att["toolUseID"], tag))
+
+    def drop_duplicate_stop_runs(self) -> None:
+        """A Stop hook run recorded both in the Stop summary and as its own attachment (the
+        same toolUseID and command) is counted once, from the attachment."""
+        for key, run_id in self.stop_summary_runs.items():
+            if key in self.stop_attachment_runs:
+                self.model.hook_runs.pop(run_id, None)
 
     def system(self, rec: Dict[str, Any], running_pid: Optional[str]) -> None:
         sub = rec.get("subtype")
@@ -517,6 +529,10 @@ class _Builder:
                                                             timestamp=ts if isinstance(ts, str) else ""))
                 self.add_event(uid, "prompt_blocked", None, None, {}, ts)
         elif sub == "stop_hook_summary":
+            # One entry per Stop hook; failedHookErrorIndexes names the ones that failed. The
+            # same run can also have its own hook attachment (same toolUseID): that one is
+            # kept (drop_duplicate_stop_runs), it also tells a cancelled run apart.
+            failed = rec.get("failedHookErrorIndexes") if isinstance(rec.get("failedHookErrorIndexes"), list) else []
             for i, info in enumerate(rec.get("hookInfos") or []):
                 if not isinstance(info, dict):
                     continue
@@ -524,8 +540,11 @@ class _Builder:
                 if tag and uid:
                     run_id = f"{uid}:{i}"
                     self.model.hook_runs[run_id] = HookRun(
-                        run_id=run_id, hook_event="Stop", hook_command=tag, outcome="success",
+                        run_id=run_id, hook_event="Stop", hook_command=tag,
+                        outcome="error" if i in failed else "success",
                         duration_ms=_int(info.get("durationMs")), timestamp=ts)
+                    if isinstance(rec.get("toolUseID"), str):
+                        self.stop_summary_runs[(rec["toolUseID"], tag)] = run_id
 
     def cost_state(self, rec: Dict[str, Any]) -> None:
         """Claude Code's own cost record. It has no timestamp: one Claude Code process rewrites

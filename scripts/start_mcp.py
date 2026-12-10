@@ -10,10 +10,12 @@ Start modes (tried in order):
                     or starts and fails at once, or does not answer in time;
                     works because server.py is stdlib-only
 
-A .venv whose python starts and fails at once (its base Python was uninstalled:
-"No Python at ...") is moved aside, so the next hook's `uv run` creates a fresh one
-and the package repair fills it: on Windows uv does not rebuild such an environment
-itself, and every hook would exit 2. Never in a development checkout (.git), and not
+A damaged .venv (its python missing or no program, its base Python uninstalled: "No
+Python at ...", or a DLL it needs missing) is moved aside, so the next hook's `uv run`
+creates a fresh one and the package repair fills it: on Windows uv does not rebuild such
+an environment itself, and every hook would exit 2. Any other failure (a scanner holding
+the file, an unrelated exit code) leaves the environment alone and only runs the server
+in the launcher's Python this time. Never in a development checkout (.git), and not
 while the signed-Python move is rebuilding the environment.
 
 On Windows this launcher also keeps the plugin environment on a signed Python
@@ -64,6 +66,15 @@ ENVIRONMENT_POLL_SECONDS = 1.0
 # A python that does not start within this is not used; it is not called broken either.
 PROBE_TIMEOUT_SECONDS = 15
 POLICY_BLOCK_ERRORS = (4551, 1260)      # App Control policy; blocked by group policy
+# What a damaged environment gives, and only that, makes it "broken" (moved aside): its python
+# is missing or no program it can run, its base Python is gone (the venv launcher prints
+# "No Python at ..." and exits 103), or Windows cannot load it (a DLL or entry point missing,
+# a bad image). Any other failure (access denied while a scanner holds the file, an unrelated
+# exit code) only means "not this time": the environment is left alone.
+BROKEN_START_ERRORS = (2, 3, 193, 216)  # file or path not found; not a valid program
+BROKEN_ERRNOS = (2, 8)                  # ENOENT, ENOEXEC
+BROKEN_EXIT_CODES = (103, 0xC0000135, 0xC0000139, 0xC000007B)
+BASE_PYTHON_GONE = "No Python at"
 PARK_ATTEMPTS = 5
 _NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0     # CREATE_NO_WINDOW
 # Each start's outcome, for the plugin health report (src/common/plugin_health.py).
@@ -104,9 +115,10 @@ def _record_start(state: str, served_by: str, detail: str = "") -> None:
 def _probe(python: Path) -> tuple[str, str]:
     """
     Whether the environment's python can run: ("runs", ""), ("blocked", why) when
-    Windows refuses to start it, ("broken", why) when it starts and fails at once or
-    is not a program, ("unknown", why) when it does not answer in time. Its stdin is
-    never the server's pipe.
+    Windows refuses to start it, ("broken", why) when it is damaged (BROKEN_* above:
+    missing, no program, its base Python gone, a DLL missing), ("failed", why) when it
+    did not run for any other reason, ("unknown", why) when it does not answer in time.
+    Only "broken" moves the environment aside. Its stdin is never the server's pipe.
     """
     try:
         result = subprocess.run([str(python), "-I", "-c", "0"], stdin=subprocess.DEVNULL,
@@ -115,12 +127,18 @@ def _probe(python: Path) -> tuple[str, str]:
     except subprocess.TimeoutExpired:
         return "unknown", f"no answer in {PROBE_TIMEOUT_SECONDS}s"
     except OSError as exc:
-        blocked = getattr(exc, "winerror", None) in POLICY_BLOCK_ERRORS
-        return ("blocked" if blocked else "broken"), str(exc)
+        winerror = getattr(exc, "winerror", None)
+        if winerror in POLICY_BLOCK_ERRORS:
+            return "blocked", str(exc)
+        damaged = winerror in BROKEN_START_ERRORS if winerror is not None else exc.errno in BROKEN_ERRNOS
+        return ("broken" if damaged else "failed"), str(exc)
     if result.returncode == 0:
         return "runs", ""
-    lines = result.stderr.decode("utf-8", "replace").strip().splitlines()
-    return "broken", lines[-1] if lines else f"exit code {result.returncode}"
+    stderr = result.stderr.decode("utf-8", "replace").strip()
+    lines = stderr.splitlines()
+    why = lines[-1] if lines else f"exit code {result.returncode}"
+    damaged = (result.returncode & 0xFFFFFFFF) in BROKEN_EXIT_CODES or BASE_PYTHON_GONE in stderr
+    return ("broken" if damaged else "failed"), why
 
 
 def _park_broken_environment() -> bool:

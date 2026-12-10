@@ -8,11 +8,12 @@ followed it), and the session has no end time. The sweep closes both, from a lat
   - SessionStart calls start_in_background(): at most once per SWEEP_EVERY_SECONDS, a
     detached process (`python -m src.main capture_sweep`) runs run_sweep(), so session start
     never waits for it;
-  - run_sweep() reads, through the normal transcript ingest, every Claude Code transcript
-    that changed after its last read and has been idle for IDLE_SECONDS (a session still
-    writing is left to its own hooks), and gives a session that is no longer active (not in
-    the active-session registry, or stale there) the end time of its transcript's last
-    record, with end_reason 'no_session_end'.
+  - run_sweep() takes every Claude Code session that is no longer active (not in the
+    active-session registry, or stale there) and whose transcript has been idle for
+    IDLE_SECONDS: it reads the transcript through the normal ingest when it changed after
+    its last read, and gives the session, when it has none, the end time of its
+    transcript's last record, with end_reason 'no_session_end'. A session still running is
+    left to its own hooks (which may be another installed copy's).
 
 Bounded: at most MAX_TRANSCRIPTS transcripts and BUDGET_SECONDS per run, the most recently
 changed first. Never raises to its caller. Kill switch: CLOUDBYTE_CAPTURE_SWEEP_DISABLED.
@@ -61,20 +62,34 @@ def start_in_background() -> bool:
             return False
         stamp.parent.mkdir(parents=True, exist_ok=True)
         stamp.write_text(datetime.now(timezone.utc).isoformat(), encoding="utf-8")
-        command = [sys.executable, "-m", "src.main", "capture_sweep"]
-        if sys.platform == "win32":
-            # As the dashboard and the package repair start: `start /B` keeps the process
-            # alive after the hook that started it exits; no console window.
-            subprocess.Popen(f'start /B "" {subprocess.list2cmdline(command)}', shell=True, cwd=str(_PLUGIN_ROOT),
-                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                             creationflags=subprocess.CREATE_NO_WINDOW)
-        else:
-            subprocess.Popen(command, cwd=str(_PLUGIN_ROOT), start_new_session=True, stdin=subprocess.DEVNULL,
-                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        _spawn_detached([sys.executable, "-m", "src.main", "capture_sweep"])
         return True
     except Exception as e:
         logger.debug(f"Capture sweep not started: {e}")
         return False
+
+
+_CREATE_NO_WINDOW = 0x08000000
+_CREATE_NEW_PROCESS_GROUP = 0x00000200
+_CREATE_BREAKAWAY_FROM_JOB = 0x01000000
+
+
+def _spawn_detached(argv: list) -> None:
+    """Start argv with no shell (no path or folder name is ever parsed by one), no window and
+    none of our standard streams, in its own process group and, when the job allows it,
+    outside the hook's job, so it outlives the hook that starts it (the pattern of
+    src/common/windows_signed_python.py)."""
+    common = dict(cwd=str(_PLUGIN_ROOT), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                  stderr=subprocess.DEVNULL, close_fds=True)
+    if sys.platform != "win32":
+        subprocess.Popen(argv, start_new_session=True, **common)
+        return
+    flags = _CREATE_NO_WINDOW | _CREATE_NEW_PROCESS_GROUP
+    try:
+        subprocess.Popen(argv, creationflags=flags | _CREATE_BREAKAWAY_FROM_JOB, **common)
+    except OSError:
+        # A job that forbids breakaway makes the start fail outright: run inside it instead.
+        subprocess.Popen(argv, creationflags=flags, **common)
 
 
 def _session_active(session_id: str, now: float) -> bool:
@@ -118,12 +133,15 @@ def run_sweep(now: Optional[float] = None, budget_seconds: float = BUDGET_SECOND
         for mtime, session_id, path, ended_at in sorted(candidates, reverse=True)[:max_transcripts]:
             if time.monotonic() - started > budget_seconds:
                 break
-            idle = now - mtime >= IDLE_SECONDS
+            # A session still running is left to its own hooks, which may be another installed
+            # copy of the plugin's: reading it here would race with that copy's writes.
+            if now - mtime < IDLE_SECONDS or _session_active(session_id, now):
+                continue
             try:
-                if idle and _changed_since_read(conn, path, mtime):
+                if _changed_since_read(conn, path, mtime):
                     ingest_transcript(path, session_id, "stop", conn=conn)
                     counts["read"] += 1
-                if idle and ended_at is None and not _session_active(session_id, now):
+                if ended_at is None:
                     last = _last_record_time(path)
                     if last:
                         conn.execute("UPDATE SESSION SET ended_at = ?, end_reason = ? "

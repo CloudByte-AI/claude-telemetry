@@ -64,8 +64,9 @@ def ensure_session_initialized(session_id: str, cwd: str, transcript_path: str =
         conn = get_db_connection()
         from src.common.prompt_identity import CLAUDE_CODE
         from src.integrations.claude.extractor import extract_project_info
-        if ensure_session(conn.cursor(), session_id, cwd, transcript_path, get_now_ist_iso(),
-                          client=CLAUDE_CODE, project=extract_project_info(cwd or "")):
+        now = get_now_ist_iso()
+        if ensure_session(conn.cursor(), session_id, cwd, transcript_path, now,
+                          client=CLAUDE_CODE, project=extract_project_info(cwd or ""), activity_at=now):
             logger.info(f"Created session: {session_id}")
         conn.commit()
         _initialized_sessions.add(session_id)

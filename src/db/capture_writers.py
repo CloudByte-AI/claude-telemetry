@@ -59,19 +59,23 @@ def _scalar(value: Any) -> Any:
 # -- sessions and prompts ---------------------------------------------------------------
 
 def ensure_session(cur: sqlite3.Cursor, session_id: str, cwd: Optional[str], transcript_path: Optional[str],
-                   created_at: str, *, client: str, project: Dict[str, Any]) -> bool:
+                   created_at: str, *, client: str, project: Dict[str, Any],
+                   activity_at: Optional[str] = None) -> bool:
     """The SESSION row (and its PROJECT), created at the session's first activity. An
-    existing row gains an absolute transcript path when it only had a relative one.
+    existing row gains an absolute transcript path when it only had a relative one, and is
+    open again when activity_at (the caller's latest activity, an ISO time with an offset or
+    a Z) is later than its end: the session was resumed after SessionEnd, or went on after
+    the capture sweep took it for ended.
     client: SESSION.client of the caller ("claude_code", "cursor", ...), always stated.
     project: the caller's PROJECT row (project_id, name, path, created_at); every client
     derives project_id with the same hash, so a folder is one project.
     True when it was created now."""
-    row = cur.execute("SELECT transcript_path, end_reason FROM SESSION WHERE session_id = ?", (session_id,)).fetchone()
+    row = cur.execute("SELECT transcript_path, ended_at FROM SESSION WHERE session_id = ?", (session_id,)).fetchone()
     if row is not None:
         if transcript_path and os.path.isabs(transcript_path) and not (row[0] and os.path.isabs(row[0])):
             cur.execute("UPDATE SESSION SET transcript_path = ? WHERE session_id = ?", (transcript_path, session_id))
-        if row[1] == "no_session_end":
-            # The capture sweep took it for ended (no SessionEnd), but it goes on: open again.
+        ended, active = _instant(row[1]), _instant(activity_at)
+        if ended is not None and active is not None and active > ended:
             cur.execute("UPDATE SESSION SET ended_at = NULL, end_reason = NULL WHERE session_id = ?", (session_id,))
         return False
     cur.execute("INSERT OR IGNORE INTO PROJECT (project_id, name, path, created_at) VALUES (?, ?, ?, ?)",

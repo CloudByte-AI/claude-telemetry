@@ -486,6 +486,15 @@ class _Ingest:
         return bool(any(t.opener is not None for t in m.turns.values()) or m.messages or m.tools
                     or m.inputs or m.events)
 
+    def latest_activity(self) -> Optional[str]:
+        """The time of the newest turn, message or tool result this read holds, or None."""
+        times = [t.timestamp for t in self.model.turns.values()]
+        times += [m.timestamp for m in self.model.messages.values()]
+        times += [t.ended_at for t in self.model.tools.values()]
+        stamped = [(w._instant(t), t) for t in times if t]
+        stamped = [pair for pair in stamped if pair[0] is not None]
+        return max(stamped)[1] if stamped else None
+
     def session_start_time(self) -> str:
         for turn in self.model.turns_in_order():
             if turn.timestamp:
@@ -523,7 +532,8 @@ class _Ingest:
         from src.common.prompt_identity import CLAUDE_CODE
         from src.integrations.claude.extractor import extract_project_info
         w.ensure_session(self.cur, self.session_id, cwd, self.transcript_path, self.session_start_time(),
-                         client=CLAUDE_CODE, project=extract_project_info(cwd or ""))
+                         client=CLAUDE_CODE, project=extract_project_info(cwd or ""),
+                         activity_at=self.latest_activity())
         for turn in self.model.turns_in_order():
             self.bind_turn(turn)
         self.write_messages()

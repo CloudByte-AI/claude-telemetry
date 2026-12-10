@@ -159,9 +159,16 @@ def _count(directory, suffix: str) -> tuple:
 def _waiting() -> dict:
     from src.common import outbox
     waiting = {"outbox": {}}
+    try:
+        with open(outbox.stats_path(), "r", encoding="utf-8") as f:
+            dropped = json.load(f)
+    except (OSError, ValueError):
+        dropped = {}
     for kind in outbox.HANDLER_MODULES:
         count, oldest = _count(str(outbox.outbox_dir(kind)), outbox.ITEM_SUFFIX)
-        waiting["outbox"][kind] = {"items": count, "oldest_seconds": oldest}
+        set_aside, _ = _count(str(outbox.outbox_dir(kind) / outbox.FAILED_DIR), outbox.ITEM_SUFFIX)
+        waiting["outbox"][kind] = {"items": count, "oldest_seconds": oldest, "set_aside": set_aside,
+                                   "dropped": dropped.get(kind) if isinstance(dropped.get(kind), dict) else {}}
     try:
         from src.guardrails import spool
         count, oldest = _count(str(spool.spool_dir()), ".json")
@@ -202,6 +209,8 @@ def _problems(result: dict) -> list:
     for name, info in parts:
         if info.get("items") and (info.get("oldest_seconds") or 0) > OLD_WAITING_SECONDS:
             problems.append(f"{name}: {info['items']} items waiting, the oldest for over a day")
+        if info.get("set_aside"):
+            problems.append(f"{name}: {info['set_aside']} items its handler could not write (set aside)")
     for change in result.get("new_fields") if isinstance(result.get("new_fields"), list) else []:
         problems.append(f"{change['source']} {change['event_name']}: new fields {', '.join(change['added'])}")
     for name in ("hooks", "new_fields", "mcp", "uv", "waiting", "schema_version"):
@@ -241,7 +250,10 @@ def render_text(result: dict) -> str:
     waiting = result.get("waiting") if isinstance(result.get("waiting"), dict) else {}
     lines += ["", "Waiting to be written:"]
     for kind, info in (waiting.get("outbox") or {}).items():
-        lines.append(f"  outbox {kind}: {info.get('items', 0)}")
+        extra = [f"{info['set_aside']} set aside"] if info.get("set_aside") else []
+        extra += [f"{n} {reason.replace('_', ' ')}" for reason, n in (info.get("dropped") or {}).items()
+                  if reason != "last_at"]
+        lines.append(f"  outbox {kind}: {info.get('items', 0)}" + (f" ({', '.join(extra)})" if extra else ""))
     for name in ("guardrails_audit", "shell_snapshots"):
         if isinstance(waiting.get(name), dict):
             lines.append(f"  {name.replace('_', ' ')}: {waiting[name].get('items', 0)}")

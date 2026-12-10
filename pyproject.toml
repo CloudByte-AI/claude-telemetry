@@ -50,3 +50,13 @@ dev = [
     "jsonschema>=4.0.0",
     "httpx>=0.27.0",
 ]
+# Runs the test suite on every core (`python -m pytest -n auto`).
+parallel-tests = [
+    "pytest-xdist>=3.6",
+]
+
+[tool.uv]
+# No dependency group is installed by default: an install's `uv sync` (installers, package
+# repair, the dashboard's `uv run`) gets only the packages the plugin runs on. Developers
+# install the test tools with `uv sync --all-groups`.
+default-groups = []
