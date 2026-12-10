@@ -376,6 +376,8 @@ def test_unloadable_provguard_config_cannot_decide(monkeypatch):
 def test_observe_outcomes_carry_their_decision_source(mode, platform, tool, data, source):
     profile(mode)
     StateStore().taint("s", {"channel": "mcp"})
+    if data.get("command", "").startswith("python "):
+        gate.decide(call("Write", file_path="/repo/x.py", content="x"))   # pg.exec: code the session wrote
     c = replace(call(tool, **data), platform=platform)
     decision = gate.decide(c)
     assert decision.source == source

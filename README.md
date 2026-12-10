@@ -370,6 +370,126 @@ tagged pastes with high detector findings taint a session. A server named in the
 merged Guardrails `mcp_allowlist` does not taint it. Detector findings warn;
 blocking comes from taint rules in enforce mode.
 
+**What does not taint**, because it carries no third-party text (measured on
+recorded tool calls, 2026-12-09):
+
+- files the agent wrote for itself in folders tied to the agent: Claude Code's
+  temp folder (`<temp>/claude/…`, `/tmp/claude-<uid>/…`: scratchpad and
+  background-task output), its spilled tool results for the same session
+  (`~/.claude/projects/<p>/<session>/tool-results/`), plan files
+  (`~/.claude/plans/`, `~/.cursor/plans/`) and Cursor's spilled tool output
+  (`~/.cursor/projects/<p>/agent-tools/`). Memory, transcripts and Cursor's
+  `mcps/` and `terminals/` still taint;
+- fetches whose every host is this machine (`localhost`, `*.localhost`,
+  loopback, `0.0.0.0`, `host.docker.internal`), by the shell or WebFetch. A
+  private address on the local network is someone else's machine and still
+  taints. Uploads, WebFetch and download-and-run on this machine are not rule
+  hits either;
+- `git pull`, `fetch` and `ls-remote` (refs and a diffstat), and `git clone`
+  of a path already on this machine. `git clone` of a remote and
+  `submodule update` still taint;
+- files inside any git working tree on this machine: the developer's other
+  repositories, as trusted as the workspace (itself a checkout). The marker
+  must be real (a `.git` folder holding `HEAD`, or a `.git` file starting
+  `gitdir:`); a repository at the home folder or a drive root does not count,
+  and neither do `Downloads` or installed-package folders;
+- the developer's own configuration in the home folder (`~/.aws/`, `~/.kube/`,
+  `~/.config/`, `~/.cloudbyte/`, shell rc files, `~/.gitconfig`,
+  `~/.claude/settings*.json`, `~/.claude/CLAUDE.md`, `~/.cursor/*.json` and
+  similar). Caches, plugins and other sessions' transcripts still taint;
+- Claude Code's memory files (`~/.claude/projects/<p>/memory/`), except one a
+  tainted session wrote or edited: the gate marks it (an empty file under
+  `~/.cloudbyte/provguard/tainted-files/`, named by the hash of its path) and
+  it taints whoever reads it next. Writing memory is never blocked;
+- files the same shell call wrote (a redirect, `tee`, or a fetcher's `-o`
+  file): a build log read back, or a saved page, which was judged when fetched;
+- a `curl` whose one response body goes to `/dev/null` with no headers shown
+  (`-o /dev/null -w '%{http_code}'`), and `npm view <pkg> <field>` for fields
+  that are not prose (`version`, `dist-tags`, `dependencies` ...);
+- the agents' own built-in MCP servers (`ccd_turn`, `ccd_session_mgmt`,
+  `claude-vscode`);
+- files in the profile's `trusted_paths`: absolute folders in either OS's form
+  (`/x`, `C:/x`, `~/x`), at most 50, never a drive, filesystem or home root.
+  For example the developers' other repositories:
+
+  ```yaml
+  trusted_paths: ["~/repos", "D:/work"]
+  ```
+
+**Files carry a session's taint.** A file is marked in
+`~/.cloudbyte/provguard/tainted-files.log` when a tainted session copies
+untrusted text into it, or when it is:
+
+- what the call that tainted the session saved (`curl -o x.sh URL`);
+- a copy (`cp`, `mv`, ...) of a marked file;
+- agent memory or an agent-instruction file (`CLAUDE.md`, `AGENTS.md`, skills, rules).
+
+A write copies untrusted text in when it shares three sampled 8-word passages
+of prose with what the session read from untrusted sources. Paths and URLs are
+left out, and a passage needs six words with a letter, so a note that names its
+folder or quotes a table of hosts and ports is not marked. A tainted session's ordinary
+code edits are not marked; marking every write tainted 65% of sessions on a prod
+replay. They are only noted, so `pg.exec` can ask before running changed code.
+
+The next session to read a marked file, even inside the workspace, is tainted
+too, so text cannot be laundered through a file. A read means a Read, a shell
+reader (`cat`, `sed`, `grep` ...), or a Grep in content mode whose output shows a
+marked file. A Grep listing only file names or counts, and `grep -l/-c/-q`,
+print no file text and carry nothing. Nothing is blocked. A clean session that
+overwrites the whole file (the Write tool) lifts its mark; an edit does not.
+`#cloudbyte-clear` lifts the marks the cleared session made. At most 3,000 marks
+are kept, for 30 days.
+
+**Script runs that reach the network taint.** When a call runs a script file
+directly (`python x.py`, `node x.js`, `bash x.sh`, `./deploy.sh`,
+`pwsh -File x.ps1`), the script is read (first 200 KB). It taints when it holds
+network code with a non-local URL or no URL at all (`requests`, `fetch(`,
+`urllib` ...), a database or cloud client (`pg`, `psycopg`, `boto3`,
+`@aws-sdk/*`, `@azure/*`, `kubernetes` ...) unless its only named host is this
+machine, or (for a shell script) any command that would taint on its own. Test
+and package runners (`npm test`, `pytest`, `make`) are not read.
+
+**Rules act only when the action can be steered or carry data out.**
+`pg.exec` asks before running a script this tainted session wrote or changed,
+or a package or test runner once the session has changed any file; running
+code it did not touch is not asked. `pg.fetch` blocks a fetch to a host not in
+`known_hosts` only when the URL can carry data out: a long encoded value in the
+query, path or subdomain, a query over 256 characters, or a request-capture
+service (`webhook.site`, `*.oast.*`, `ngrok` ...). Reading a page is not blocked.
+
+`pg.mcp` asks before any MCP call that is not clearly a read. The first verb in
+the tool name decides: a read (`get`, `list`, `search`, `view` ...) passes, and
+anything else asks, including a name with no known verb (`TransferFunds`,
+`DeleteRepository`, `UnlockDoor`, `Execute`). Guardrails' `mcp.write` alone knows
+only a few write verbs; on the InjecAgent benchmark it let 83% of direct-harm
+calls through. The agent's own tools (the desktop app's `ccd_*` servers, the
+plugin's `record_observation`) are not asked.
+
+**Installed packages taint, even inside the workspace**: reads of
+`node_modules`, `site-packages`, `vendor`, `.venv`, `~/.m2`, `go/pkg/mod`,
+`~/.cargo/registry`, `~/.npm`, and installed agent plugins and editor
+extensions (`~/.claude/plugins`, `~/.cursor/extensions`, `~/.vscode/extensions`)
+are someone else's text. Listing their file names (Glob) does not taint.
+
+**Remote data commands taint.** Their output is text someone else can write
+(a customer's input in a database row, a request line in a log):
+`kubectl`/`oc` `logs`, `exec`, `attach`, `debug` and `cp` from a pod; `aws logs`
+reads, `ssm get-command-invocation`, `s3 cp|mv|sync` from `s3://`,
+`s3api get-object`, DynamoDB reads, Athena results, SQS receives, `lambda
+invoke`, Cognito user reads; `az vm run-command`, `monitor log-analytics` and
+`app-insights`, webapp, function and container-app logs; `gcloud logging`,
+`compute ssh`, `storage cat`, `sql connect`; `ssh host <command>`; `scp` and
+`rsync` from a remote source; and database clients (`psql`, `pg_dump`, `mysql`,
+`mongosh`, `redis-cli`, `sqlcmd`) pointed at a host that is not this machine.
+Metadata and listing calls (`kubectl get`, `aws sts`, `describe-*`), uploads,
+local databases and `docker` do not taint.
+
+**Claude Code's own reminders are not findings.** A `<system-reminder>` block
+whose whole content is one of Claude Code's own templates (the memory-age note,
+the Read tool's malware note and truncation notice, the short-file warnings,
+the browser extension's batching hint) is dropped before the detector scans.
+A fake reminder, or a real one with anything added, is still a high finding.
+
 **Redaction (`detector.strip_lines`, off by default).** In any mode except `off`,
 when untrusted output has a high-severity finding, Claude Code's PostToolUse
 returns `updatedToolOutput`, a copy of the output in its original shape (every

@@ -92,6 +92,31 @@ class Profile:
     commands: dict
     fingerprint: str
     errors: tuple[str, ...] = ()
+    # Folders whose files never taint, as written in the policy (`~` and
+    # variables are expanded where used, on each machine).
+    trusted_paths: tuple[str, ...] = ()
+
+
+# An absolute folder in either OS's form, so one org-wide policy serves every
+# machine: `/x`, `C:/x` or `C:\x`, `\\server\share`, or `~/x`.
+_ABSOLUTE = re.compile(r"^(?:/|[A-Za-z]:[\\/]|\\\\|~[\\/])")
+# A filesystem root or the bare home folder: trusting it trusts Downloads too.
+_TOO_BROAD = re.compile(r"^(?:[\\/]+|[A-Za-z]:[\\/]*|~[\\/]*)$")
+
+
+def _trusted_paths(value) -> tuple[str, ...]:
+    if not isinstance(value, list) or len(value) > 50:
+        raise ValueError("trusted_paths must be a list of at most 50 folders")
+    folders = []
+    for item in value:
+        if not isinstance(item, str):
+            raise ValueError("trusted_paths entries must be text")
+        folder = item.strip()
+        if (not folder or len(folder) > 512 or any(c in folder for c in "\x00\r\n")
+                or not _ABSOLUTE.match(folder) or _TOO_BROAD.match(folder)):
+            raise ValueError(f"invalid trusted folder: {item!r} (an absolute folder, not a drive or home root)")
+        folders.append(folder)
+    return tuple(dict.fromkeys(folders))
 
 
 def _mapping(value, allowed, label):
@@ -119,7 +144,9 @@ def _managed_marker(value) -> None:
 
 
 def parse_profile(raw) -> Profile:
-    raw = _mapping(raw, ("schema_version", "mode", "untrusted", "when_tainted", "detector", "commands", "ui_managed"), "profile")
+    raw = _mapping(raw, ("schema_version", "mode", "untrusted", "trusted_paths", "when_tainted", "detector", "commands",
+                         "ui_managed"), "profile")
+    trusted_paths = _trusted_paths(raw.get("trusted_paths", []))
     if "ui_managed" in raw:
         _managed_marker(raw["ui_managed"])
     if type(raw.get("schema_version", 1)) is not int or raw.get("schema_version", 1) != 1:
@@ -177,7 +204,7 @@ def parse_profile(raw) -> Profile:
     # tool that rendered this file can name it the way events here do.
     from src.common.yaml_cache import fingerprint as _fingerprint
     fingerprint = _fingerprint(raw) or ""
-    return Profile(mode, untrusted, tuple(rules), detector, commands, fingerprint)
+    return Profile(mode, untrusted, tuple(rules), detector, commands, fingerprint, trusted_paths=trusted_paths)
 
 
 @lru_cache(maxsize=16)

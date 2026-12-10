@@ -227,6 +227,12 @@ class StateStore:
                             marker.unlink(missing_ok=True)
             except FileNotFoundError:
                 pass
+        for seen in self.sessions.glob("*.seen"):     # files.remember: untrusted passages read
+            try:
+                if seen.stat().st_mtime < cutoff:
+                    seen.unlink(missing_ok=True)
+            except OSError:
+                pass
         for aside in self.sessions.glob("*.stale"):
             try:
                 if aside.stat().st_mtime < cutoff:

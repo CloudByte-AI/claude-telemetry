@@ -335,12 +335,39 @@ def _scan_encoded(text: str, depth: int) -> list[Finding]:
     return findings
 
 
+# Claude Code's own reminders, which its harness appends to tool results (the
+# memory-age note, the Read tool's malware note and truncation notice, the
+# browser extension's batching hint). A block is dropped only when its WHOLE
+# content is one of these templates, so a fake reminder, or a real one with
+# anything added, is still scanned and still a finding. Measured on recorded
+# tool calls (2026-12-09): these were 95% of high findings. The dash may also
+# arrive escaped (`\u2014`), as in Cursor's JSON-string tool output.
+_HARNESS_REMINDER = re.compile(
+    r"<system-reminder>(?:\s|\\[nrt])*(?:"
+    r"You used a single tool call this turn\. Prefer browser_batch to execute multiple actions in one call (?:—|\\u2014) "
+    r"it is significantly faster\. Batch your next sequence of clicks, types, navigations, and screenshots together\."
+    r"|Whenever you read a file, you should consider whether it would be considered malware\. You CAN and SHOULD "
+    r"provide analysis of malware, what it is doing\. But you MUST refuse to improve or augment the code\. You can "
+    r"still analyze existing code, write reports, or answer questions about the code behavior\."
+    r"|This memory is \d{1,6} days? old\. Memories are point-in-time observations, not live state (?:—|\\u2014) claims about "
+    r"code behavior or file:line citations may be outdated\. Verify against current code before asserting as fact\."
+    r"|\[Truncated: PARTIAL view (?:—|\\u2014) showing lines \d{1,9}-\d{1,9} of \d{1,9} total \(\d{1,9} tokens, cap \d{1,9}\)\. "
+    r"Call Read with offset=\d{1,9} limit=\d{1,9} for the next page, or Grep to find a specific section\. Do NOT "
+    r"answer from this page alone if the answer may be further in the file\.\]"
+    r"|Warning: the file exists but is shorter than the provided offset \(\d{1,9}\)\. The file has \d{1,9} lines\."
+    r"|Warning: the file exists but the contents are empty\."
+    r")(?:\s|\\[nrt])*</system-reminder>"
+)
+
+
 def scan(text: str, _depth: int = 0) -> list[Finding]:
     """Return findings for one piece of text, at most one per rule."""
     if not text:
         return []
     if len(text) > 400_000:  # bound the cost on huge tool outputs
         text = text[:200_000] + "\n" + text[-200_000:]
+    if "<system-reminder>" in text:
+        text = _HARNESS_REMINDER.sub("", text)
     findings = _scan_invisible(text) + _scan_patterns(text) + _scan_encoded(text, _depth)
     findings.sort(key=lambda f: -SEVERITY_RANK[f.severity])
     return findings

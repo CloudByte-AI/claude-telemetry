@@ -252,6 +252,9 @@ def pre_tool_skip(raw, platform: str = "claude") -> bool:
         session = payload.get("conversation_id" if platform == "cursor" else "session_id")
         if not isinstance(session, str) or not session:
             return False
+        # A clean session's whole-file Write lifts a mark (gate._unmark_overwrites).
+        if payload.get("tool_name") == "Write" and marked_keys():
+            return False
         if stored and session_state(session) is not False:
             return False
         return not (enforce and could_touch_state(payload))
@@ -332,7 +335,8 @@ def payload_may_taint(payload: dict, project_dir: str | None = None) -> bool:
     if name in FILE_TOOLS:
         return _file_read_external(tool_input, cwd, project_dir)
     if name in SHELL_TOOLS:
-        return shell_may_taint(str(tool_input.get("command") or ""))
+        command = str(tool_input.get("command") or "")
+        return shell_may_taint(command) or _shell_reads_marked(command, cwd)
     return False
 
 
@@ -372,7 +376,9 @@ def cursor_payload_may_taint(payload) -> bool:
         if not isinstance(tool_input, dict):
             tool_input = {}
         if name in CURSOR_SHELL_TOOLS:
-            return shell_may_taint(str(payload.get("command") or tool_input.get("command") or ""))
+            command = str(payload.get("command") or tool_input.get("command") or "")
+            cwd = _cursor_path(payload.get("cwd") or tool_input.get("working_directory"))
+            return shell_may_taint(command) or _shell_reads_marked(command, cwd)
         if name in FILE_TOOLS:
             paths = {f: payload.get(f) or tool_input.get(f) for f in _CURSOR_PATH_FIELDS}
             roots = [_cursor_path(r) for r in (payload.get("workspace_roots") or []) if r]
@@ -420,6 +426,21 @@ def _split_drive(text: str) -> tuple:
     return "", text
 
 
+# Installed-package folders: someone else's text even inside the workspace
+# (channels.is_dependency uses this same list). Matched as whole path segments.
+DEPENDENCY_DIRS = ("node_modules", "bower_components", "site-packages", "dist-packages", "vendor", ".venv", "venv",
+                   ".m2/repository", "go/pkg/mod", ".cargo/registry", ".gradle/caches", ".pnpm-store", ".yarn/cache",
+                   ".npm",
+                   # Installed agent plugins and editor extensions: git clones of someone else's repository.
+                   ".claude/plugins", ".cursor/extensions", ".vscode/extensions", ".vscode-server/extensions")
+_DEPENDENCY_SEGMENTS = tuple(f"/{d}/" for d in DEPENDENCY_DIRS)
+
+
+def is_dependency(path: str) -> bool:
+    text = str(path or "").replace("\\", "/").lower() + "/"
+    return any(segment in text for segment in _DEPENDENCY_SEGMENTS)
+
+
 def _file_read_external(tool_input: dict, cwd, project_dir, fields=_PATH_FIELDS) -> bool:
     """channels.classify's Read / Grep / Glob branch, on the payload itself."""
     resolved = []
@@ -430,7 +451,70 @@ def _file_read_external(tool_input: dict, cwd, project_dir, fields=_PATH_FIELDS)
                 resolved.append(path)
     root = project_dir or cwd or ""
     paths = resolved or [cwd or ""]
-    return any(not is_inside(p, root, cwd=cwd) for p in paths)
+    return (any(not is_inside(p, root, cwd=cwd) or is_dependency(p) for p in paths)
+            or _any_marked(paths, folders=True))
+
+
+# -- files that carry a taint (files.py, its index read here without imports) ------
+
+_MARKS = "tainted-files.log"
+_marks_cache: dict = {"stamp": None, "keys": frozenset()}
+
+
+def _mark_key(path: str) -> str:
+    """files.key, the same resolution."""
+    return os.path.normcase(os.path.realpath(os.path.expanduser(str(path))))
+
+
+def marked_keys() -> frozenset:
+    """The marked files' keys; empty when there is no log (the usual case)."""
+    path = os.path.join(directory(), _MARKS)
+    try:
+        stat = os.stat(path)
+    except OSError:
+        return frozenset()
+    stamp = (stat.st_mtime_ns, stat.st_size)
+    if _marks_cache["stamp"] != stamp:
+        import time
+        from .files import replay     # stdlib only; loaded once marks exist
+        try:
+            with open(path, encoding="utf-8", errors="ignore") as stream:
+                keys = frozenset(replay(stream, time.time()))
+        except OSError:
+            keys = frozenset({"?"})     # unreadable: let the classifier decide
+        _marks_cache.update(stamp=stamp, keys=keys)
+    return _marks_cache["keys"]
+
+
+def _any_marked(paths, folders: bool = False) -> bool:
+    keys = marked_keys()
+    if not keys:
+        return False
+    if "?" in keys:
+        return True
+    for path in paths:
+        if not path:
+            continue
+        key = _mark_key(path)
+        if key in keys:
+            return True
+        if folders:
+            prefix = key.rstrip("\\/") + os.sep
+            if any(k.startswith(prefix) for k in keys):
+                return True
+    return False
+
+
+def _shell_reads_marked(command: str, cwd) -> bool:
+    """Whether a word of a shell command names a marked file (fast and loose: the classifier decides)."""
+    keys = marked_keys()
+    if not keys:
+        return False
+    if "?" in keys:
+        return True
+    words = [w.strip("'\"") for w in command.replace(";", " ").replace("|", " ").replace("&", " ").split()]
+    candidates = [resolve_path(w, cwd) for w in words if w and not w.startswith("-") and ("/" in w or "\\" in w or "." in w)]
+    return _any_marked([c for c in candidates if c])
 
 
 def is_inside(path: str, root: str, cwd: str | None = None) -> bool:
@@ -478,6 +562,12 @@ _SUBCOMMAND_READS = {
     "pip": frozenset({"download", "index"}),
     "pip3": frozenset({"download", "index"}),
 }
+# Remote data commands (channels.remote_data_read): logs, remote command output,
+# object contents, database rows. Any of these names sends the call to the parser.
+_REMOTE_DATA_NAMES = frozenset({
+    "kubectl", "oc", "aws", "az", "gcloud", "ssh", "scp", "rsync",
+    "psql", "pg_dump", "mysql", "mongosh", "mongo", "redis-cli", "sqlcmd",
+})
 # Inline interpreter code and PowerShell .NET calls that reach the network
 # (channels._NETWORK_CODE / _POWERSHELL_NETWORK), as lowercase fragments.
 _NETWORK_FRAGMENTS = ("urllib", "requests", "http", "urlopen", "axios", "fetch", "webclient", "download")
@@ -505,9 +595,15 @@ def shell_may_taint(command: str) -> bool:
     if any(fragment in text for text in (lowered, *readings) for fragment in _NETWORK_FRAGMENTS):
         return True
     words = set().union(*(_words(text) for text in readings))
-    if not words.isdisjoint(_FETCH_NAMES) or not words.isdisjoint(_READER_NAMES):
+    if not words.isdisjoint(_FETCH_NAMES) or not words.isdisjoint(_READER_NAMES) or not words.isdisjoint(_REMOTE_DATA_NAMES):
+        return True
+    # A script file run directly (channels.script_network reads it).
+    if any(token.endswith(_SCRIPT_SUFFIXES) for text in readings for token in text.split()):
         return True
     return any(name in words and not words.isdisjoint(reads) for name, reads in _SUBCOMMAND_READS.items())
+
+
+_SCRIPT_SUFFIXES = (".py", ".js", ".mjs", ".cjs", ".ts", ".mts", ".sh", ".bash", ".zsh", ".ps1", ".rb", ".pl", ".php")
 
 
 # -- state retention ----------------------------------------------------------

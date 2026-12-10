@@ -69,11 +69,20 @@ def track(call, output, can_replace: bool, record: bool = True) -> Tracked | Non
         return None
     store = StateStore()
     store.maintain()
-    source = channels.classify(call, cfg)
+    source = channels.classify(call, cfg, output)
     if not source or not source.taints:
         return None
     # Taint is the defence. Optional warning/detector failures cannot undo it.
     state = store.taint(call.session_id, source.to_dict())
+    # What this very call saved (`curl -o x.sh URL`) carries the taint: the gate
+    # ran before the session was tainted, so it could not mark it.
+    try:
+        from . import files
+        files.mark(channels.marking_targets(call), call.session_id)
+        # What it read, so a later write that copies it in carries the taint (files.overlap).
+        files.remember(call.session_id, flatten(output))
+    except Exception as exc:
+        logging.getLogger(__name__).warning("could not record what the tainting call wrote or read: %s", exc)
     findings = []
     try:
         text = flatten(output)

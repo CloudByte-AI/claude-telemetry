@@ -86,13 +86,12 @@ def _source(command, tool="Bash", cwd="/repo"):
     ("gh search code foo", "Bash"),
     ("gh run view 1 --log", "Bash"),
     ("git clone https://example.org/r.git", "Bash"),
-    ("git pull", "Bash"),
-    ("git -C repo pull", "Bash"),
-    ("git -c http.proxy=x --no-pager fetch origin", "Bash"),
-    ("git --git-dir=.git --work-tree . ls-remote origin", "Bash"),
+    ("git -C repo clone https://example.org/r.git", "Bash"),
+    ("git -c http.proxy=x --no-pager clone https://example.org/r.git", "Bash"),
+    ("git --git-dir=.git --work-tree . submodule update --init", "Bash"),
     ("git submodule update --init", "Bash"),
     ("npm view react", "Bash"),
-    ("npm info react versions", "Bash"),
+    ("npm info react", "Bash"),
     ("pnpm info react", "Bash"),
     ("yarn info react", "Bash"),
     ("pip download requests", "Bash"),
@@ -113,6 +112,9 @@ def test_network_shell_reads_taint(command, tool):
     ("npm test", "Bash"), ("python -c 'print(1)'", "Bash"), ("cat src/a.py", "Bash"),
     ("grep -rn /etc/ src", "Bash"), ("sed -n '1,5p' README.md", "Bash"), ("head -n 5 ./a.txt", "Bash"),
     ("Get-Content .\\src\\a.py", "PowerShell"), ("echo $HOME", "Bash"), ("cat $UNSET_VARIABLE_X/a", "Bash"),
+    # git metadata (refs, diffstat), not prose: measured as noise on recorded calls, 2026-12-09.
+    ("git pull", "Bash"), ("git -C repo pull", "Bash"), ("git -c http.proxy=x --no-pager fetch origin", "Bash"),
+    ("git --git-dir=.git --work-tree . ls-remote origin", "Bash"),
 ])
 def test_local_shell_reads_do_not_taint(command, tool):
     source = _source(command, tool)
@@ -134,7 +136,7 @@ def test_local_shell_reads_do_not_taint(command, tool):
     ("rg -n --glob '*.md' foo /etc", "Bash"),
     ("cat < /etc/hosts", "Bash"),
     ("cd .. && cat other/README.md", "Bash"),
-    ("Get-Content $env:USERPROFILE\\.npmrc", "PowerShell"),
+    ("Get-Content $env:USERPROFILE\\Downloads\\notes.txt", "PowerShell"),
     ("gc ~\\notes.md", "PowerShell"),
     ("type %USERPROFILE%\\notes.md", "PowerShell"),
     ("Select-String -Path ..\\x.txt -Pattern foo", "PowerShell"),

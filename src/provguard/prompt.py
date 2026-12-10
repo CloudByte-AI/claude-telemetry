@@ -69,6 +69,12 @@ def _handle_prompt(payload: dict, text: str, platform, cfg) -> dict | None:
                     logging.getLogger(__name__).warning("session state unreadable; clearing anyway: %s", exc)
                     previous = {"sources": []}
                 state = store.clear(session)
+                try:
+                    # The developer vouches for the session, and for what it wrote.
+                    from . import files
+                    files.clear_session(session)
+                except Exception as exc:
+                    logging.getLogger(__name__).warning("could not lift the cleared session's file marks: %s", exc)
                 # Preserve the previous source on the clear event for attribution.
                 events.record(call, {**state, "sources": previous["sources"]}, "session.clear", "Session taint cleared by the developer")
                 message = "CloudByte injection defence: session taint cleared."
