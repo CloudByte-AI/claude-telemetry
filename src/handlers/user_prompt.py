@@ -430,6 +430,11 @@ def handle_user_prompt():
         kind = kinds.classify_hook_prompt(_raw_prompt(hook_data))
         is_system_turn = kind.kind in kinds.SYSTEM_OPENER_KINDS
         prompt_text = fix_text(kind.text)
+        # What the security scan and the model check see: the whole prompt without the
+        # context Claude Code adds, whatever its kind. The kind only decides how the prompt
+        # is stored, so no text shape can skip a check. Empty only for a message that is
+        # nothing but Claude Code's own blocks (a background report).
+        checked_text = fix_text(extract_user_text_from_hook_data(hook_data))
 
         if not prompt_text and kind.kind != kinds.SHELL_INPUT:
             logger.warning("No prompt content provided (after filtering system messages)")
@@ -467,11 +472,10 @@ def handle_user_prompt():
             # The session's folder picks the workspace security profiles; the
             # payload cwd follows `cd`, CLAUDE_PROJECT_DIR does not.
             _sec_cfg = load_security_config(cwd=cwd, workspace_root=os.environ.get("CLAUDE_PROJECT_DIR"))
-            # Text a person sent; a turn Claude Code started itself carries its own output.
-            if _sec_cfg.enabled and prompt_text and not is_system_turn:
-                _sec_result = scan_text(prompt_text, _sec_cfg.prompt_config)
+            if _sec_cfg.enabled and checked_text:
+                _sec_result = scan_text(checked_text, _sec_cfg.prompt_config)
                 if _sec_result.findings:
-                    _masked = mask_text(prompt_text, _sec_result.findings)
+                    _masked = mask_text(checked_text, _sec_result.findings)
                     _sec_result.masked_text = _masked
                     write_finding(
                         session_id=session_id,
@@ -552,7 +556,7 @@ def handle_user_prompt():
         # Before the prompt is stored: a blocked prompt never ran. Fails open.
         try:
             from src.handlers.model_access import check_prompt as check_prompt_model
-            _model_block = None if is_system_turn else check_prompt_model(hook_data, prompt_id=turn_prompt_id)
+            _model_block = check_prompt_model(hook_data, prompt_id=turn_prompt_id) if checked_text else None
         except Exception as _model_err:
             logger.warning(f"Model access check error (non-fatal, prompt proceeding): {_model_err}")
             _model_block = None

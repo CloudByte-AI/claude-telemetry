@@ -24,6 +24,11 @@ from typing import Any, Dict, List, Optional
 OUTCOME_PRIORITY = {"interrupted": 3, "api_error": 2, "completed": 1, "unknown": 0}
 
 
+def _count(value: Any) -> int:
+    """A token count: a number (not a flag), else 0."""
+    return int(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else 0
+
+
 @dataclass
 class AssistantMsg:
     """One assistant message = one model request (its records merged)."""
@@ -54,15 +59,15 @@ class AssistantMsg:
 
     def tokens(self) -> Dict[str, int]:
         """The message's usage in the plugin's column names (0 when absent)."""
-        u = self.usage or {}
+        u = self.usage if isinstance(self.usage, dict) else {}
         creation = u.get("cache_creation") if isinstance(u.get("cache_creation"), dict) else {}
         return {
-            "input_tokens": int(u.get("input_tokens") or 0),
-            "output_tokens": int(u.get("output_tokens") or 0),
-            "cache_read_tokens": int(u.get("cache_read_input_tokens") or 0),
-            "cache_creation_tokens": int(u.get("cache_creation_input_tokens") or 0),
-            "cache_creation_5m_tokens": int(creation.get("ephemeral_5m_input_tokens") or 0),
-            "cache_creation_1h_tokens": int(creation.get("ephemeral_1h_input_tokens") or 0),
+            "input_tokens": _count(u.get("input_tokens")),
+            "output_tokens": _count(u.get("output_tokens")),
+            "cache_read_tokens": _count(u.get("cache_read_input_tokens")),
+            "cache_creation_tokens": _count(u.get("cache_creation_input_tokens")),
+            "cache_creation_5m_tokens": _count(creation.get("ephemeral_5m_input_tokens")),
+            "cache_creation_1h_tokens": _count(creation.get("ephemeral_1h_input_tokens")),
         }
 
     @property
@@ -206,6 +211,10 @@ class SessionModel:
     entrypoint: Optional[str] = None
     client_version: Optional[str] = None
     record_types: Dict[str, set] = field(default_factory=dict)   # type -> field names (drift)
+    # Records this read could not use (a shape this parser does not know): skipped one by
+    # one, so the rest of the session is still stored. {field: how many records}.
+    skipped_records: int = 0
+    unexpected_fields: Dict[str, int] = field(default_factory=dict)
 
     def turns_in_order(self) -> List[Turn]:
         return sorted(self.turns.values(), key=lambda t: t.order)

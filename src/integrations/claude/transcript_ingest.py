@@ -96,8 +96,9 @@ def _tool_json(value: Any) -> str:
 
 class _Ingest:
     def __init__(self, model: SessionModel, session_id: str, conn, cwd: Optional[str],
-                 transcript_path: Optional[str]):
+                 transcript_path: Optional[str], replace_finals: Iterable[str] = ()):
         self.model = model
+        self.replace_finals = set(replace_finals)
         self.session_id = session_id
         self.conn = conn
         self.cur = conn.cursor()
@@ -304,10 +305,11 @@ class _Ingest:
             if final is None or row is None or not turn.closed:
                 continue
             try:
-                if w.insert_response_once(self.cur, {
-                        "message_id": final.message_id, "prompt_id": row, "uuid": final.uuid,
-                        "parent_uuid": final.parent_uuid, "response_text": final.text, "model": final.model,
-                        "timestamp": _ist(final.timestamp) or get_now_ist_iso()}):
+                reply = {"message_id": final.message_id, "prompt_id": row, "uuid": final.uuid,
+                         "parent_uuid": final.parent_uuid, "response_text": final.text, "model": final.model,
+                         "timestamp": _ist(final.timestamp) or get_now_ist_iso()}
+                if w.insert_response_once(self.cur, reply) or (
+                        turn.jsonl_prompt_id in self.replace_finals and w.replace_response(self.cur, reply)):
                     self.result.responses += 1
                     self.result.new_finals[turn.jsonl_prompt_id] = (row, final.text)
             except Exception as e:   # one turn's reply must not cost the rest
@@ -515,11 +517,13 @@ class _Ingest:
 
 
 def ingest_session(model: SessionModel, session_id: str, conn, cwd: Optional[str] = None,
-                   transcript_path: Optional[str] = None) -> IngestResult:
+                   transcript_path: Optional[str] = None, replace_finals: Iterable[str] = ()) -> IngestResult:
     """Write one read of a transcript. Repeating it with the same or a longer read changes
-    nothing that was right and adds what was missing. Raises on a database error after
-    rolling back (the caller keeps its transcript position, so the read is retried)."""
-    job = _Ingest(model, session_id, conn, cwd, transcript_path)
+    nothing that was right and adds what was missing. replace_finals: the turns whose reply
+    this read's hook named (a Stop): a stored reply that differs is replaced (the turn went
+    on after an earlier Stop). Raises on a database error after rolling back (the caller
+    keeps its transcript position, so the read is retried)."""
+    job = _Ingest(model, session_id, conn, cwd, transcript_path, replace_finals)
     try:
         return job.run()
     except Exception:
@@ -576,11 +580,21 @@ def ingest_transcript(path, session_id: str, reader: str, *, cwd: Optional[str] 
     else:
         window = read_window(path, reader, conn=conn, include_workflow_agents=True)
     from src.common.agent_facts import hook_ended_runs
+    # A turn whose reply is stored is over and keeps that reply on every later read (a read
+    # without the Stop hook's text must not pick another one); this hook's own text wins.
+    stored_finals = w.stored_final_texts(conn.cursor(), session_id)
+    hook_finals = dict(final_text_hints or {})
     model = parse_session(window.events, session_id, agent_meta=window.agent_meta,
-                          ended_prompt_ids=ended_prompt_ids, final_text_hints=final_text_hints,
+                          ended_prompt_ids=set(ended_prompt_ids) | set(stored_finals),
+                          final_text_hints={**stored_finals, **hook_finals},
                           latest_turn_ended=latest_turn_ended,
                           agent_stops=hook_ended_runs(conn.cursor(), session_id))
-    result = ingest_session(model, session_id, conn, cwd=cwd, transcript_path=str(path))
+    if model.skipped_records or model.unexpected_fields:
+        # A Claude Code format change: the rest of the session is stored; this says what to adapt.
+        logger.warning(f"Transcript {Path(path).name}: {model.skipped_records} record(s) skipped, "
+                       f"fields of an unexpected type (read as missing): {model.unexpected_fields}")
+    result = ingest_session(model, session_id, conn, cwd=cwd, transcript_path=str(path),
+                            replace_finals=set(hook_finals))
     result.read = window.describe()
     if not full:
         for pid in result.held:

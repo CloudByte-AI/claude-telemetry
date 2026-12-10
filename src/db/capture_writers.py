@@ -46,7 +46,14 @@ def _upsert(cur: sqlite3.Cursor, table: str, keys: Tuple[str, ...], row: Dict[st
         sql += f" ON CONFLICT({', '.join(keys)}) DO UPDATE SET {', '.join(sets)} WHERE {' OR '.join(changed) or '0'}"
     else:
         sql += f" ON CONFLICT({', '.join(keys)}) DO NOTHING"
-    cur.execute(sql, tuple(row.get(c) for c in columns))
+    cur.execute(sql, tuple(_scalar(row.get(c)) for c in columns))
+
+
+def _scalar(value: Any) -> Any:
+    """A value a column can hold. Values come from client files whose shape can change; one
+    that is not text, a number or NULL (a list or an object where a value was expected) is
+    stored as NULL, never failing the write of everything else."""
+    return value if value is None or isinstance(value, (str, int, float, bytes)) else None
 
 
 def _ensure_columns(cur: sqlite3.Cursor) -> None:
@@ -180,6 +187,36 @@ def insert_response_once(cur: sqlite3.Cursor, row: Dict[str, Any]) -> bool:
     return True
 
 
+def replace_response(cur: sqlite3.Cursor, row: Dict[str, Any]) -> bool:
+    """The prompt's reply becomes this message: for a turn that went on after an earlier Stop
+    named its reply (another Stop hook made Claude Code continue it), when its next Stop names
+    a later one. The new row is inserted, the prompt's IO_TOKENS row (whose message_id refers
+    to RESPONSE) moves to it, then the old row is deleted, so a sync consumer sees both
+    changes and the reference is valid at every step. True when it changed."""
+    if not (row.get("response_text") or "").strip():
+        return False
+    old = cur.execute("SELECT message_id FROM RESPONSE WHERE prompt_id = ? LIMIT 1", (row["prompt_id"],)).fetchone()
+    if old is None or old[0] == row["message_id"]:
+        return False
+    cur.execute("INSERT INTO RESPONSE (message_id, prompt_id, uuid, parent_uuid, response_text, model, timestamp) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (row["message_id"], row["prompt_id"], row.get("uuid"), row.get("parent_uuid"),
+                 row["response_text"], row.get("model"), row["timestamp"]))
+    cur.execute("UPDATE IO_TOKENS SET message_id = ? WHERE prompt_id = ? AND message_id = ?",
+                (row["message_id"], row["prompt_id"], old[0]))
+    cur.execute("DELETE FROM RESPONSE WHERE message_id = ?", (old[0],))
+    return True
+
+
+def stored_final_texts(cur: sqlite3.Cursor, session_id: str) -> Dict[str, str]:
+    """{client turn id: its stored reply's text} for the session's turns that have one: a
+    reply once named (by a Stop hook, or the transcript) stays the reply on every later read."""
+    rows = cur.execute("SELECT up.jsonl_prompt_id, r.response_text FROM RESPONSE r "
+                       "JOIN USER_PROMPT up ON up.prompt_id = r.prompt_id "
+                       "WHERE up.session_id = ? AND up.jsonl_prompt_id IS NOT NULL", (session_id,)).fetchall()
+    return {jsonl: text for jsonl, text in rows if text}
+
+
 def upsert_assistant_message(cur: sqlite3.Cursor, row: Dict[str, Any]) -> None:
     _upsert(cur, "ASSISTANT_MESSAGE", ("message_id",), row, fill=("prompt_id",),
             overwrite=("seq", "role", "text", "has_tool_use"), latest=("stop_reason",))
@@ -245,6 +282,11 @@ def refresh_io_tokens(cur: sqlite3.Cursor, prompt_id: str) -> bool:
         "COALESCE(SUM(cache_read_tokens), 0), COALESCE(SUM(output_tokens), 0) FROM MODEL_REQUEST "
         "WHERE prompt_id = ? AND tool_use_count = 0", (prompt_id,)).fetchone()
     if not sums or sums[0] == 0:
+        # None now; an earlier read may have counted one that later turned out to call a tool
+        # (its first record was written before its tool call): give that usage back.
+        cur.execute("UPDATE IO_TOKENS SET input_tokens = 0, cache_creation_tokens = 0, cache_read_tokens = 0, "
+                    "output_tokens = 0 WHERE prompt_id = ? AND (input_tokens != 0 OR cache_creation_tokens != 0 "
+                    "OR cache_read_tokens != 0 OR output_tokens != 0)", (prompt_id,))
         return False
     want = tuple(sums[1:5])
     response = cur.execute("SELECT message_id FROM RESPONSE WHERE prompt_id = ? LIMIT 1", (prompt_id,)).fetchone()

@@ -78,6 +78,36 @@ _WRAPPERS = [re.compile(p, f) for p, f in _WRAPPER_PATTERNS]
 _OPEN_TAG = re.compile(r"<([a-zA-Z][\w-]*)>")
 _SLASH = re.compile(r"^/(?P<name>[A-Za-z0-9][\w:.-]*)(?:\s+(?P<args>[\s\S]*))?$")
 
+# The blocks Claude Code writes its own messages with. A message is one of these kinds only
+# when it is nothing but such blocks: a person who pastes a tag into a prompt also writes
+# other text, so that prompt stays a typed prompt.
+_TASK_NOTIFICATION_BLOCK = re.compile(r"<task-notification>[\s\S]*?</task-notification>")
+_AGENT_MESSAGE_BLOCK = re.compile(r"<agent-message\b[^>]*>[\s\S]*?</agent-message>")
+_SHELL_INPUT_BLOCK = re.compile(r"<bash-input>[\s\S]*?</bash-input>")
+_COMMAND_BLOCK = re.compile(r"<(command-[\w-]+)>[\s\S]*?</\1>")
+_LOCAL_OUTPUT_BLOCK = re.compile(
+    r"<(local-command-stdout|local-command-stderr|local-command-caveat|bash-stdout|bash-stderr)>[\s\S]*?</\1>")
+
+
+def _only(text: str, block: "re.Pattern[str]") -> bool:
+    """Whether text is one or more of these blocks and nothing else (whitespace aside)."""
+    rest, found = block.subn("", text or "")
+    return found > 0 and not rest.strip()
+
+
+def is_local_output(text: str) -> bool:
+    """Whether text is a built-in command's or a shell-mode command's output: output blocks
+    (with the command's own tags at most) and nothing else."""
+    rest, found = _LOCAL_OUTPUT_BLOCK.subn("", clean_prompt_text(text))
+    return found > 0 and not _COMMAND_BLOCK.sub("", rest).strip()
+
+
+def _is_peer_text(text: str) -> bool:
+    """A message from another session: Claude Code's peer preamble or tag, with the message
+    block itself."""
+    starts = text.startswith(PEER_PREFIX) or text.lstrip().startswith("<agent-message")
+    return starts and _AGENT_MESSAGE_BLOCK.search(text) is not None
+
 
 @dataclass(frozen=True)
 class Classified:
@@ -122,7 +152,12 @@ def tags(text: str) -> Dict[str, str]:
 def record_text(record: Dict[str, Any]) -> str:
     """The plain text of a transcript user record (string content or text items)."""
     message = record.get("message")
-    content = message.get("content") if isinstance(message, dict) else None
+    return content_text(message.get("content") if isinstance(message, dict) else None)
+
+
+def content_text(content: Any) -> str:
+    """The plain text of a message content value: a string, or a list of text items (and
+    bare strings) joined by a blank line. '' for anything else."""
     if isinstance(content, str):
         return content
     if isinstance(content, list):
@@ -187,25 +222,23 @@ def register_hook_rule(order: int) -> Callable[[HookRule], HookRule]:
 
 @register_hook_rule(10)
 def _hook_task_notification(text: str) -> Optional[Classified]:
-    return _task_notification(text) if text.lstrip().startswith("<task-notification>") else None
+    return _task_notification(text) if _only(text, _TASK_NOTIFICATION_BLOCK) else None
 
 
 @register_hook_rule(20)
 def _hook_peer(text: str) -> Optional[Classified]:
-    if text.startswith(PEER_PREFIX) or text.lstrip().startswith("<agent-message"):
-        return Classified(PEER_MESSAGE, _peer_text(text))
-    return None
+    return Classified(PEER_MESSAGE, _peer_text(text)) if _is_peer_text(text) else None
 
 
 @register_hook_rule(30)
 def _hook_shell_input(text: str) -> Optional[Classified]:
-    if "<bash-input>" in text:
-        return Classified(SHELL_INPUT, "")
-    return None
+    return Classified(SHELL_INPUT, "") if _only(text, _SHELL_INPUT_BLOCK) else None
 
 
 @register_hook_rule(40)
 def _hook_command_tag(text: str) -> Optional[Classified]:
+    if not _only(text, _COMMAND_BLOCK):
+        return None
     values = tags(text)
     name = (values.get("command-name") or "").lstrip("/")
     if not name:
@@ -274,8 +307,7 @@ def _origin_kind(rec: Dict[str, Any]) -> str:
 
 @register_record_rule(40)
 def _rec_peer(rec: Dict[str, Any], text: str) -> Optional[Classified]:
-    if _origin_kind(rec) == "peer" or rec.get("turnOrigin") == "peer" \
-            or text.startswith(PEER_PREFIX) or text.lstrip().startswith("<agent-message"):
+    if _origin_kind(rec) == "peer" or rec.get("turnOrigin") == "peer" or _is_peer_text(text):
         origin = rec.get("origin") if isinstance(rec.get("origin"), dict) else {}
         body = origin.get("body") if isinstance(origin.get("body"), str) else None
         return Classified(PEER_MESSAGE, _peer_text(body or text))
@@ -285,7 +317,7 @@ def _rec_peer(rec: Dict[str, Any], text: str) -> Optional[Classified]:
 @register_record_rule(50)
 def _rec_task_notification(rec: Dict[str, Any], text: str) -> Optional[Classified]:
     if _origin_kind(rec) == "task-notification" or rec.get("turnOrigin") == "task_notification" \
-            or text.lstrip().startswith("<task-notification>"):
+            or _only(clean_prompt_text(text), _TASK_NOTIFICATION_BLOCK):
         return _task_notification(text)
     return None
 
@@ -311,19 +343,18 @@ def _rec_meta(rec: Dict[str, Any], text: str) -> Optional[Classified]:
 
 @register_record_rule(80)
 def _rec_local_output(rec: Dict[str, Any], text: str) -> Optional[Classified]:
-    if any(t in text for t in ("<local-command-stdout>", "<local-command-stderr>",
-                               "<local-command-caveat>", "<bash-stdout>", "<bash-stderr>")):
-        return _NOT_INPUT
-    return None
+    return _NOT_INPUT if is_local_output(text) else None
 
 
 @register_record_rule(90)
 def _rec_shell_input(rec: Dict[str, Any], text: str) -> Optional[Classified]:
-    return Classified(SHELL_INPUT, "") if "<bash-input>" in text else None
+    return Classified(SHELL_INPUT, "") if _only(clean_prompt_text(text), _SHELL_INPUT_BLOCK) else None
 
 
 @register_record_rule(100)
 def _rec_command(rec: Dict[str, Any], text: str) -> Optional[Classified]:
+    if not _only(clean_prompt_text(text), _COMMAND_BLOCK):
+        return None
     values = tags(text)
     name = (values.get("command-name") or "").lstrip("/")
     if not name:
@@ -381,9 +412,9 @@ def classify_queued_command(attachment: Dict[str, Any]) -> Classified:
     mode = attachment.get("commandMode") or ""
     origin = attachment.get("origin") if isinstance(attachment.get("origin"), dict) else {}
     kind_of_origin = origin.get("kind", "")
-    text = attachment.get("prompt") if isinstance(attachment.get("prompt"), str) else ""
+    text = content_text(attachment.get("prompt"))     # a string, or a list of text items
     if mode == "task-notification" or kind_of_origin == "task-notification" \
-            or text.lstrip().startswith("<task-notification>"):
+            or _only(clean_prompt_text(text), _TASK_NOTIFICATION_BLOCK):
         return _task_notification(text)
     if kind_of_origin == "peer":
         body = origin.get("body") if isinstance(origin.get("body"), str) else None

@@ -32,6 +32,7 @@ Key format: the table's key column as text; for a two-column key, the two values
 U+001F (unit separator).
 """
 
+import re
 import sqlite3
 from typing import Dict, List, Tuple
 
@@ -102,6 +103,21 @@ def trigger_name(table: str, event: str) -> str:
     return f"sync_{TRIGGER_VERSION}_{table.lower()}_{event}"
 
 
+_TRIGGER_NAME = re.compile(r"^sync_v(\d+)_(\w+)_(insert|update|delete)$")
+
+
+def _older_own_trigger(name: str) -> bool:
+    """Whether a trigger is one this module made in an older TRIGGER_VERSION, on a table it
+    still logs. A newer plugin copy's triggers, triggers on tables only a newer copy logs, and
+    anyone else's triggers are left alone: older copies on the same database never update, so
+    they must never undo what a newer copy set up."""
+    m = _TRIGGER_NAME.match(name)
+    if not m:
+        return False
+    own_tables = {table.lower() for table in SYNCED_TABLES}
+    return int(m.group(1)) < int(TRIGGER_VERSION[1:]) and m.group(2) in own_tables
+
+
 def _trigger_body(table: str, key_sql: str, op: str) -> str:
     return (f"DELETE FROM {LOG_TABLE} WHERE table_name = '{table}' AND row_key = {key_sql}; "
             f"INSERT INTO {LOG_TABLE} (table_name, row_key, op, changed_at) "
@@ -110,7 +126,8 @@ def _trigger_body(table: str, key_sql: str, op: str) -> str:
 
 def ensure_sync_change_log(cursor: sqlite3.Cursor) -> int:
     """Create the log table and the triggers of every synced table that exists, and drop
-    triggers of an older TRIGGER_VERSION. Idempotent: when everything is in place it costs one
+    this module's triggers of an older TRIGGER_VERSION (never a newer version's, never those of
+    a table it does not log, never anyone else's). Idempotent: when everything is in place it costs one
     sqlite_master read and one PRAGMA per synced table. A table without its key columns (an
     older shape) gets no triggers. Returns how many triggers it created. The caller commits."""
     cursor.execute(LOG_TABLE_DDL)
@@ -136,7 +153,7 @@ def ensure_sync_change_log(cursor: sqlite3.Cursor) -> int:
                 cursor.execute(f"CREATE TRIGGER IF NOT EXISTS {name} AFTER {sql_event} ON {table} "
                                f"BEGIN {_trigger_body(table, key_sql.format(r=row), op)} END")
                 created += 1
-    for stale in sorted(t for t in triggers if t.startswith("sync_") and t not in expected):
+    for stale in sorted(t for t in triggers if t not in expected and _older_own_trigger(t)):
         cursor.execute(f"DROP TRIGGER IF EXISTS {stale}")
     if created:
         logger.info(f"Sync change log: {created} trigger(s) created")

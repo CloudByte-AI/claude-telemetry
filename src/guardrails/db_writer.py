@@ -16,6 +16,8 @@ event_id) and deletes only the files it wrote, so concurrent drains are safe.
                                                  which never gets a TOOL row)
     ask, TOOL row the client marked denied    -> rejected (TOOL.status, the client's own
                                                  denial kind: it never ran)
+    ask, TOOL row marked interrupted          -> rejected (no result: it was cut off with
+                                                 its turn, and no PostToolUse saw it run)
     ask, TOOL row marked completed or error   -> approved (the tool ran)
     ask, TOOL row with no status (older rows):
          output is Claude Code's rejection    -> rejected
@@ -264,7 +266,7 @@ def resolve_user_decision(cursor, row: dict) -> str | None:
     try:
         found, output, status = _tool_output(cursor, tool_use_id)
         if found:
-            if status == "denied":
+            if status in ("denied", "interrupted"):
                 return REJECTED
             if status in ("completed", "error"):
                 return APPROVED

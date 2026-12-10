@@ -12,8 +12,8 @@ Linking rules (all exact ids; the order of records is only a fallback):
   - an agent's assistant record: Claude Code stamps an agent's records with the turn that
     is current when each is written, and a background agent goes on working while new
     turns start, so its chain can name the turn before the one it was made in. Its turn is
-    the latest turn first stamped (on any record of the read) at or before its own time,
-    never one before its chain's turn;
+    the latest main-conversation turn first stamped (on any record of the read) at or
+    before its own time, never one before its chain's turn;
   - an assistant message is its `message.id`; its records are merged, its usage is the
     last record's (every record of a split response carries the same final usage since
     2.1.306; earlier versions put partial usage on early records);
@@ -31,7 +31,7 @@ for drift detection), and a missing field degrades one value, never the read.
 import bisect
 import hashlib
 import re
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
 from src.integrations.claude import message_kinds as kinds
 from src.integrations.claude.session_model import (
@@ -40,6 +40,39 @@ from src.integrations.claude.session_model import (
 )
 
 AGENT_TOOL_NAMES = frozenset({"Agent", "Task"})
+
+# The type of each record field this parser reads, as Claude Code writes it (versions 2.1.145
+# to 2.1.337 use exactly these types). A value of another type is treated as missing
+# (_Builder.checked), so a format change degrades one value instead of failing the read.
+# NUMBER is an int or a float, never a bool.
+NUMBER = (int, float)
+_RECORD_FIELDS: Dict[str, Tuple[type, ...]] = {
+    **{name: (str,) for name in (
+        "type", "uuid", "parentUuid", "promptId", "timestamp", "sessionId", "version", "entrypoint",
+        "subtype", "agentId", "_agent_id", "_workflow_id", "requestId", "requestRef", "requestedModel",
+        "promptSource", "turnOrigin", "toolDenialKind", "id", "aiTitle", "customTitle", "wakeupSource",
+        "effort", "content")},
+    **{name: (bool,) for name in (
+        "isSidechain", "isMeta", "isCompactSummary", "isApiErrorMessage", "hasUnknownModelCost")},
+    **{name: (dict,) for name in (
+        "message", "attachment", "origin", "compactMetadata", "modelUsage", "promptSubmitEnding", "commandRun")},
+    **{name: NUMBER for name in (
+        "startTime", "thinkingDurationMs", "totalCostUSD", "totalDuration", "totalAPIDuration",
+        "totalAPIDurationWithoutRetries", "totalToolDuration", "totalLinesAdded", "totalLinesRemoved",
+        "retryAttempt", "maxRetries")},
+    "hookInfos": (list,),
+    "toolUseResult": (dict, list, str),
+    "error": (dict, str),
+}
+_MESSAGE_FIELDS: Dict[str, Tuple[type, ...]] = {
+    "id": (str,), "model": (str,), "role": (str,), "stop_reason": (str,), "usage": (dict,), "content": (str, list),
+}
+
+
+def _fits(value: Any, allowed: Tuple[type, ...]) -> bool:
+    if isinstance(value, bool):
+        return bool in allowed
+    return isinstance(value, allowed)
 # A turn is over when its last main-thread message stops for one of these reasons.
 _ENDING_STOP_REASONS = frozenset({"end_turn", "stop_sequence", "max_tokens", "refusal",
                                   "model_context_window_exceeded"})
@@ -124,6 +157,7 @@ class _Builder:
         self.tool_results: Dict[str, Dict[str, Any]] = {}
         self.context_pid: Dict[int, Optional[str]] = {}     # record order -> turn current there
         self.first_stamped: Dict[str, str] = {}             # prompt id -> earliest record time carrying it
+        self.main_turn_ids: Set[str] = set()                # prompt ids the main conversation carries
         self.local_command_records: List[Dict[str, Any]] = []
         self.workflow_launches: Dict[str, ToolCall] = {}   # workflow run id -> its launching call
         self.saw_system_local_command = False
@@ -170,8 +204,34 @@ class _Builder:
         self.model.record_types.setdefault(name, set()).update(
             k for k in rec.keys() if not k.startswith("_"))
 
+    def checked(self, rec: Any) -> Optional[Dict[str, Any]]:
+        """The record with every field this parser reads in a type Claude Code writes it
+        in (_RECORD_FIELDS, _MESSAGE_FIELDS); a field of another type counts as missing,
+        which every rule tolerates. None for a line that is not an object."""
+        if not isinstance(rec, dict):
+            self.model.skipped_records += 1
+            return None
+        bad = [k for k, allowed in _RECORD_FIELDS.items() if rec.get(k) is not None and not _fits(rec[k], allowed)]
+        message = rec.get("message")
+        bad_message = [] if not isinstance(message, dict) else [
+            k for k, allowed in _MESSAGE_FIELDS.items() if message.get(k) is not None and not _fits(message[k], allowed)]
+        content = message.get("content") if isinstance(message, dict) else None
+        bad_items = isinstance(content, list) and any(not isinstance(item, (dict, str)) for item in content)
+        if not (bad or bad_message or bad_items):
+            return rec
+        rec = {k: v for k, v in rec.items() if k not in bad}
+        if bad_message or bad_items:
+            message = {k: v for k, v in message.items() if k not in bad_message}
+            if bad_items:
+                message["content"] = [item for item in content if isinstance(item, (dict, str))]
+            rec["message"] = message
+        for name in bad + [f"message.{k}" for k in bad_message] + (["message.content[]"] if bad_items else []):
+            self.model.unexpected_fields[name] = self.model.unexpected_fields.get(name, 0) + 1
+        return rec
+
     # -- pass 1: every record in read order ----------------------------------------------
     def read(self, events: List[Dict[str, Any]]) -> None:
+        events = [rec for rec in (self.checked(r) for r in events) if rec is not None]
         for rec in events:
             uid = rec.get("uuid")
             if uid:
@@ -182,52 +242,64 @@ class _Builder:
             if stamped and isinstance(when, str) and when and (
                     stamped not in self.first_stamped or when < self.first_stamped[stamped]):
                 self.first_stamped[stamped] = when
+            if stamped and self.agent_of(rec) is None:
+                self.main_turn_ids.add(stamped)
 
         main_pid: Optional[str] = None
         agent_pid: Dict[str, Optional[str]] = {}
         for order, rec in enumerate(events):
-            if not isinstance(rec, dict):
-                continue
-            self.note_fields(rec)
-            agent_id = self.agent_of(rec)
-            rtype = rec.get("type")
-            if agent_id is None:
-                if rec.get("entrypoint"):
-                    self.model.entrypoint = rec.get("entrypoint")
-                if rec.get("version"):
-                    self.model.client_version = rec.get("version")
-            if rtype == "user":
-                pid = rec.get("promptId")
-                if agent_id is None:
-                    self.main_user(rec, order, main_pid)
-                    if pid:
-                        main_pid = pid
-                    elif not kinds.is_tool_result(rec):
-                        cls = kinds.classify_user_record(rec)
-                        if cls is not None and cls.opens_turn and rec.get("uuid"):
-                            main_pid = rec["uuid"]     # a client without prompt ids
-                else:
-                    self.agent_user(rec, agent_id)
-                    if pid:
-                        agent_pid[agent_id] = pid
-            elif rtype == "assistant":
-                self.context_pid[order] = main_pid if agent_id is None else agent_pid.get(agent_id)
-                self.assistant(rec, order, agent_id)
-            elif rtype == "attachment" and agent_id is None:
-                self.attachment(rec, main_pid)
-            elif rtype == "system" and agent_id is None:
-                self.system(rec, main_pid)
-            elif rtype == "ai-title" and rec.get("aiTitle"):
-                self.model.ai_title = rec["aiTitle"]
-            elif rtype == "custom-title" and rec.get("customTitle"):
-                self.model.custom_title = rec["customTitle"]
-            elif rtype == "cost-state":
-                self.cost_state(rec)
+            try:
+                main_pid = self.read_one(order, rec, main_pid, agent_pid)
+            except Exception:
+                # A shape this parser does not know: this record is skipped and counted, the
+                # rest of the session is still read (a failed read saves no position, so it
+                # would fail again at every later read).
+                self.model.skipped_records += 1
 
         if not self.saw_system_local_command:
             for rec, cls in self.local_command_records:
                 self.add_event(rec.get("uuid"), "local_command", cls.command_name, rec.get("promptId"),
                                {}, rec.get("timestamp"))
+
+    def read_one(self, order: int, rec: Dict[str, Any], main_pid: Optional[str],
+                 agent_pid: Dict[str, Optional[str]]) -> Optional[str]:
+        """One record of pass 1. Returns the main conversation's turn after it."""
+        self.note_fields(rec)
+        agent_id = self.agent_of(rec)
+        rtype = rec.get("type")
+        if agent_id is None:
+            if rec.get("entrypoint"):
+                self.model.entrypoint = rec.get("entrypoint")
+            if rec.get("version"):
+                self.model.client_version = rec.get("version")
+        if rtype == "user":
+            pid = rec.get("promptId")
+            if agent_id is None:
+                self.main_user(rec, order, main_pid)
+                if pid:
+                    main_pid = pid
+                elif not kinds.is_tool_result(rec):
+                    cls = kinds.classify_user_record(rec)
+                    if cls is not None and cls.opens_turn and rec.get("uuid"):
+                        main_pid = rec["uuid"]     # a client without prompt ids
+            else:
+                self.agent_user(rec, agent_id)
+                if pid:
+                    agent_pid[agent_id] = pid
+        elif rtype == "assistant":
+            self.context_pid[order] = main_pid if agent_id is None else agent_pid.get(agent_id)
+            self.assistant(rec, order, agent_id)
+        elif rtype == "attachment" and agent_id is None:
+            self.attachment(rec, main_pid)
+        elif rtype == "system" and agent_id is None:
+            self.system(rec, main_pid)
+        elif rtype == "ai-title" and rec.get("aiTitle"):
+            self.model.ai_title = rec["aiTitle"]
+        elif rtype == "custom-title" and rec.get("customTitle"):
+            self.model.custom_title = rec["customTitle"]
+        elif rtype == "cost-state":
+            self.cost_state(rec)
+        return main_pid
 
     def main_user(self, rec: Dict[str, Any], order: int, running_pid: Optional[str]) -> None:
         pid = rec.get("promptId")
@@ -239,8 +311,7 @@ class _Builder:
         if kinds.is_tool_result(rec):
             self.collect_tool_results(rec, pid)
             return
-        if pid in self.model.turns and any(t in text for t in ("<local-command-stdout>",
-                                                               "<local-command-stderr>")):
+        if pid in self.model.turns and kinds.is_local_output(text):
             # Output of a built-in command on a turn opened as a slash command: that turn
             # was a built-in command after all (close_turns). Never opens a turn itself.
             self.model.turns[pid].has_local_output = True
@@ -488,7 +559,9 @@ class _Builder:
         """Move an agent's request to the turn that was current when it was made, when the
         session had moved on past its chain's turn (see the module docstring). Only ever
         moves a request later; main-conversation requests keep their chain's turn."""
-        starts = sorted((when, pid) for pid, when in self.first_stamped.items())
+        # Turns are the main conversation's prompt ids (a workflow's agents carry ids of their
+        # own that are no turn); each starts at the earliest record, in any file, carrying it.
+        starts = sorted((when, pid) for pid, when in self.first_stamped.items() if pid in self.main_turn_ids)
         if len(starts) < 2:
             return
         times = [when for when, _ in starts]

@@ -1,9 +1,11 @@
 """
 SessionEnd Handler
 
-Called when a Claude Code session ends.
-Recovers any prompt/response pairs the stop hook missed, then shuts down the
-shared worker/dashboard if no other session (Claude Code or Cursor) needs it.
+Called when a Claude Code session ends. Records the session's end and writes the outbox,
+shuts down the shared worker/dashboard if no other session (Claude Code or Cursor) needs
+it, then reads the transcript for anything the Stop hook missed and drains the guardrails
+audit spool (its decisions read the rows that read stores). Claude Code gives this hook
+about 1.5 s; a read cut short is redone by the capture sweep.
 """
 
 import json
@@ -41,6 +43,32 @@ def read_stdin_data() -> dict:
     return {}
 
 
+def _record_session_end(session_id: str, reason) -> bool:
+    """SESSION.ended_at and end_reason, for a session that has its row. True when written.
+    Never raises."""
+    try:
+        from src.common.time_utils import get_now_ist_iso
+        from src.db.manager import get_db_connection
+        conn = get_db_connection()
+        cur = conn.execute("UPDATE SESSION SET ended_at = ?, end_reason = ? WHERE session_id = ?",
+                           (get_now_ist_iso(), reason or "other", session_id))
+        conn.commit()
+        return cur.rowcount > 0
+    except Exception as e:
+        logger.warning(f"Could not record the session end: {e}")
+        return False
+
+
+def _drain_outbox() -> None:
+    """Write the hook-only data that waited for the database (src/common/outbox.py). An item
+    whose row is not stored yet keeps waiting. Never raises."""
+    try:
+        from src.common import outbox
+        outbox.drain()
+    except Exception as e:
+        logger.warning(f"Outbox drain error (non-fatal): {e}")
+
+
 def handle_session_end():
     """
     Handle the SessionEnd hook with summary generation.
@@ -50,10 +78,12 @@ def handle_session_end():
         "session_id": "uuid"
     }
 
-    Process:
+    Process (cheap and important first):
     1. Read session_id from stdin
-    2. Recover any prompt/response pairs the stop hook missed
+    2. Record the session's end; drain the outbox
     3. Shut down the shared worker/dashboard if no other session needs it
+    4. Read the transcript for what the Stop hook missed, end a row it created, drain
+       the outbox again and the guardrails audit spool
     """
     setup_logging(log_to_file=True, log_to_console=False, log_dir=get_claude_logs_dir())
     logger.info("=== SessionEnd Handler ===")
@@ -94,6 +124,36 @@ def handle_session_end():
         except Exception as exc:
             logger.debug(f"guardrails: ask markers sweep failed (non-fatal): {exc}")
 
+        # Claude Code gives a plugin's SessionEnd hook about 1.5 s whatever its own timeout and
+        # then ends it, so the cheap writes come first and the full read of the transcript last:
+        # cut short, it is redone by the capture sweep (src/integrations/claude/capture_sweep.py).
+
+        # -- The session's end ------------------------------------------------
+        # A session where something happened has its row (stored at its first prompt); one
+        # where nothing happened has none, and gets none. A row the final read creates gets
+        # its end after that read.
+        _reason = hook_data.get("reason") if isinstance(hook_data.get("reason"), str) else None
+        ended = _record_session_end(session_id, _reason)
+
+        # Hook-only data that waited for the database. (The guardrails audit spool waits for
+        # the read below: an ask's decision is read from the TOOL row the read may still store.)
+        _drain_outbox()
+
+        # Kill worker process - but only if no other session (this or another
+        # Claude Code window, or a Cursor session) is still relying on the
+        # shared worker/dashboard at localhost:4723. See
+        # src/common/session_registry.py and shutdown_worker_if_no_active_sessions().
+        logger.info("🚀 Checking whether it's safe to shut down the shared worker...")
+
+        # Returns False when another session is still active, so report what
+        # actually happened rather than always claiming the worker was killed.
+        shutdown_attempted = False
+        try:
+            from src.workers.kill_worker import shutdown_worker_if_no_active_sessions
+            shutdown_attempted = shutdown_worker_if_no_active_sessions(session_id)
+        except Exception as e:
+            logger.error(f"❌ Failed to run kill_worker functions: {e}", exc_info=True)
+
         # ── Fallback: recover any missed stop-hook pairs ─────────────────────
         # Covers the case where the user denied a tool / interrupted on the
         # last turn of the session, preventing the stop hook from firing.
@@ -115,27 +175,9 @@ def handle_session_end():
                     )
         except Exception as _re:
             logger.warning(f"SessionEnd missed-pair recovery failed: {_re}")
-
-        # -- The session's end ------------------------------------------------
-        # After the final read: a session where something happened has its row by now; one
-        # where nothing happened has none, and gets none.
-        try:
-            from src.common.time_utils import get_now_ist_iso
-            from src.db.manager import get_db_connection
-            _conn = get_db_connection()
-            _reason = hook_data.get("reason") if isinstance(hook_data.get("reason"), str) else None
-            _conn.execute("UPDATE SESSION SET ended_at = ?, end_reason = ? WHERE session_id = ?",
-                          (get_now_ist_iso(), _reason or "other", session_id))
-            _conn.commit()
-        except Exception as _end_err:
-            logger.warning(f"Could not record the session end: {_end_err}")
-
-        # Hook-only data that waited for the database (src/common/outbox.py).
-        try:
-            from src.common import outbox
-            outbox.drain()
-        except Exception as _ob_err:
-            logger.warning(f"Outbox drain error (non-fatal): {_ob_err}")
+        if not ended:
+            _record_session_end(session_id, _reason)
+        _drain_outbox()
 
         # ── Drain the guardrails audit spool ─────────────────────────────────
         # A tool rejected on the session's last turn has no later Stop or
@@ -145,21 +187,6 @@ def handle_session_end():
             _drain_guardrails()
         except Exception as _gr_err:
             logger.warning(f"Guardrails audit drain error (non-fatal): {_gr_err}")
-
-        # Kill worker process - but only if no other session (this or another
-        # Claude Code window, or a Cursor session) is still relying on the
-        # shared worker/dashboard at localhost:4723. See
-        # src/common/session_registry.py and shutdown_worker_if_no_active_sessions().
-        logger.info("🚀 Checking whether it's safe to shut down the shared worker...")
-
-        # Returns False when another session is still active, so report what
-        # actually happened rather than always claiming the worker was killed.
-        shutdown_attempted = False
-        try:
-            from src.workers.kill_worker import shutdown_worker_if_no_active_sessions
-            shutdown_attempted = shutdown_worker_if_no_active_sessions(session_id)
-        except Exception as e:
-            logger.error(f"❌ Failed to run kill_worker functions: {e}", exc_info=True)
 
         logger.info("Session end handler completing...")
 

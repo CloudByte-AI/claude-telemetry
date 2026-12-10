@@ -1,11 +1,13 @@
 """
 Hook payload envelopes and field fingerprints.
 
-record() keeps what a hook received, as an envelope: every field verbatim except content,
-which is replaced by {"sha256": ..., "length": ...}. Content is the prompt, tool input and
-output, assistant text, and any other text longer than LONG_TEXT characters. So the store
-never holds a prompt (including one a security scan blocked), only its hash, and a parsing
-bug or a new field can still be re-read from the envelope for RETENTION_DAYS.
+record() keeps what a hook received, as an envelope: its structure, field names, numbers and
+flags, and the text of known metadata fields (METADATA_KEYS: ids, names, enum-like values,
+paths), verbatim. Every other text value, and every content field as a whole (CONTENT_KEYS:
+the prompt, tool input and output, assistant text), is replaced by {"sha256": ..., "length":
+...}. Default-deny: a text field a client adds later is hashed until it is listed here, so
+the store never holds a prompt, a command line or any other free text, and a parsing bug or a
+new field can still be checked from the envelope for RETENTION_DAYS.
 
 Every envelope and every transcript record type also leaves a fingerprint: the set of field
 names it carried, per source and event (CAPTURE_FINGERPRINT). A field name never seen before
@@ -21,6 +23,7 @@ puts the envelope in the outbox (src/common/outbox.py) instead of losing it. Nev
 
 import hashlib
 import json
+import re
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, Iterable, List, Optional
 
@@ -31,6 +34,17 @@ logger = get_logger(__name__)
 
 CONTENT_KEYS = frozenset({"prompt", "tool_input", "tool_response", "last_assistant_message", "message", "content",
                           "agent_message", "output", "stdout", "stderr", "result", "summary", "text"})
+# Text kept verbatim, wherever it appears: identifiers, names and enum-like values of the hook
+# payloads (session_id, background_tasks[].status, effort.level, ...), and local paths.
+METADATA_KEYS = frozenset({
+    "session_id", "prompt_id", "tool_use_id", "agent_id", "agent_type", "turn_id", "message_id", "task_id", "id",
+    "hook_event_name", "permission_mode", "level", "model", "source", "reason", "via", "trigger", "type", "status",
+    "tool_name", "command_name", "command_source", "invoked_by", "expansion_type", "server", "tool",
+    "transcript_path", "agent_transcript_path", "cwd",
+})
+# Text kept only when it is a code, not a sentence (StopFailure's error: model_not_found).
+_CODE_KEYS = frozenset({"error"})
+_CODE = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
 LONG_TEXT = 512
 MAX_ENVELOPE_CHARS = 16384
 RETENTION_DAYS = 30
@@ -41,16 +55,18 @@ def _digest(value: Any) -> Dict[str, Any]:
     return {"sha256": hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest(), "length": len(text)}
 
 
-def envelope(payload: Any, long_text: int = LONG_TEXT) -> Any:
-    """The payload with every content field (CONTENT_KEYS, and text longer than long_text)
-    replaced by its hash and length."""
+def envelope(payload: Any, long_text: int = LONG_TEXT, key: Optional[str] = None) -> Any:
+    """The payload with every content field (CONTENT_KEYS) and every text value that is not
+    known metadata (METADATA_KEYS, a code under _CODE_KEYS, at most long_text characters)
+    replaced by its hash and length. key: the field the value sits under."""
     if isinstance(payload, dict):
-        return {k: (_digest(v) if k in CONTENT_KEYS and v not in (None, "", {}, []) else envelope(v, long_text))
+        return {k: (_digest(v) if k in CONTENT_KEYS and v not in (None, "", {}, []) else envelope(v, long_text, k))
                 for k, v in payload.items()}
     if isinstance(payload, list):
-        return [envelope(v, long_text) for v in payload]
-    if isinstance(payload, str) and len(payload) > long_text:
-        return _digest(payload)
+        return [envelope(v, long_text, key) for v in payload]
+    if isinstance(payload, str) and payload:
+        kept = (key in METADATA_KEYS and len(payload) <= long_text) or (key in _CODE_KEYS and _CODE.match(payload))
+        return payload if kept else _digest(payload)
     return payload
 
 

@@ -518,8 +518,9 @@ V5_TABLES_DDL = (
         timestamp       DATETIME
     )
     """,
-    # Hook payloads as received, with every content field (prompt, tool input and output,
-    # assistant text) replaced by its SHA-256 and length. Kept 30 days, for re-parsing a
+    # Hook payloads as received: structure, numbers, flags and known metadata text (ids,
+    # names, enum values, paths) kept; every other text and every content field replaced by
+    # its SHA-256 and length (src/common/hook_payload_log.py). Kept 30 days, for checking a
     # field after a parser fix and for spotting client changes.
     """
     CREATE TABLE IF NOT EXISTS HOOK_PAYLOAD (
