@@ -322,8 +322,30 @@ def classify(call, cfg, output=None) -> Source | None:
 
 class _EveryChannelUntrusted:
     """A profile stand-in that distrusts every channel: classify() under it taints
-    whenever any profile could."""
+    whenever any profile could. An instance can carry the org's trusted folders."""
     untrusted = {key: True for key in ("mcp", "web", "files_outside_workspace", "network_shell", "suspicious_paste")}
+
+    def __init__(self, trusted_paths=()):
+        self.trusted_paths = tuple(trusted_paths)
+
+
+def is_local(call, trusted_paths=()) -> bool:
+    """
+    Whether this call's result is the developer's own content: the project, their
+    other git repositories, the org's trusted folders, their own config, files the
+    agent wrote for itself, this machine (localhost) and ordinary command output.
+    Outside content is everything a profile could distrust (web, every MCP server,
+    allowlisted or not, network commands, files outside the project, installed
+    packages, files a tainted session wrote) and anything unrecognised.
+
+    The content shield reads this: on the developer's own content it only warns,
+    never removes text the agent may go on to edit, and its findings never taint
+    the session (src/shield/hooks.py, src/provguard/link.py).
+    """
+    if call.mcp_server or call.tool_name in MCP_RESOURCE_TOOLS or call.kind == "mcp":
+        return False
+    source = classify(call, _EveryChannelUntrusted(trusted_paths))
+    return source is not None and not source.taints
 
 
 def may_taint(call) -> bool:

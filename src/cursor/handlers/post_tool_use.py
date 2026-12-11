@@ -88,26 +88,57 @@ def write_tool_row(hook_data: dict, output_json: str | None, keep_existing: bool
     })
 
 
-def provenance_context(hook_data: dict, failed: bool = False, record: bool = True) -> str | None:
+def provenance_context(hook_data: dict, failed: bool = False, record: bool = True, screened=None) -> str | None:
     """
     The injection defence's ingress step (src/provguard/post_tool.py) for a
     Cursor tool call: taints the conversation when the call brought untrusted
     content in, and returns the warning for `additional_context`, or None.
+    `screened` is the shield's verdict on the same result (defence_context).
     Only a call that could taint (fastpath.cursor_payload_may_taint, stdlib
-    only) loads that code. Never raises; independent of the TOOL row write.
+    only) loads that code, unless the shield flagged it. Never raises;
+    independent of the TOOL row write.
     """
+    flagged = (getattr(screened, "level", None) in ("injection", "severe")
+               and bool(getattr(screened, "escalate", False)))
     try:
         from src.provguard import fastpath
-        if not fastpath.cursor_payload_may_taint(hook_data):
+        if not flagged and not fastpath.cursor_payload_may_taint(hook_data):
             if not fastpath.disabled() and fastpath.sweep_due():
                 from src.provguard.state import StateStore
                 StateStore().maintain()
             return None
         from src.provguard.post_tool import handle_cursor
-        return handle_cursor(hook_data, failed=failed, record=record)
+        return handle_cursor(hook_data, failed=failed, record=record, screen=screened)
     except Exception as e:
         logger.warning(f"Injection defence ingress tracking failed: {e}")
         return None
+
+
+def shield_screen(hook_data: dict, failed: bool = False):
+    """The injection shield's Screened result for this Cursor result (src/shield/hooks.py), or None.
+    Never raises."""
+    try:
+        from src.hook_entry import _shield_active
+        if not _shield_active():
+            return None
+        from src.shield.hooks import screen_cursor
+        return screen_cursor(hook_data, failed=failed)
+    except Exception as exc:
+        logger.warning(f"Injection shield skipped: {exc}")
+        return None
+
+
+def defence_context(hook_data: dict, failed: bool = False) -> str | None:
+    """
+    The injection defence's text for one Cursor result: the shield screens it
+    first, then provguard taints with the shield's verdict (src/provguard/link.py).
+    Provguard's taint notice comes first. Cursor cannot replace a result, so
+    both can only warn. Never raises.
+    """
+    screened = shield_screen(hook_data, failed)
+    texts = [provenance_context(hook_data, failed=failed, screened=screened), getattr(screened, "answer", None)]
+    texts = [t for t in texts if t]
+    return "\n\n".join(texts) if texts else None
 
 
 def merge_context(output: dict, context: str | None) -> dict:
@@ -130,7 +161,7 @@ def handle_post_tool_use() -> None:
     try:
         hook_data = read_stdin_json()
         # First, and on its own: the taint must not depend on the TOOL row write.
-        provenance = provenance_context(hook_data)
+        provenance = defence_context(hook_data)
         logger.info(f"postToolUse full payload: {json.dumps(hook_data, default=str)}")
         debug(f"payload keys: {list(hook_data.keys())}")
 

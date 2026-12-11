@@ -401,7 +401,7 @@ def _line_starts(text: str) -> list[int]:
     return starts
 
 
-def strip_lines(text: str) -> tuple[str, tuple[str, ...]]:
+def strip_lines(text: str, extra=()) -> tuple[str, tuple[str, ...]]:
     """
     `text` with every line that carries an injection pattern removed, and the
     rules that removed something (invisible characters included).
@@ -412,6 +412,11 @@ def strip_lines(text: str) -> tuple[str, tuple[str, ...]]:
     removal leaves a marker line: `[injection defence removed a line: <rule>]`,
     or `... removed N lines: <rule>` for one match spanning several lines.
     Invisible tag and zero-width characters are deleted. Linear in len(text).
+
+    `extra` is (rule, first line, last line) tuples, 0-based line indexes of the
+    text after invisible characters are deleted (which never adds or removes a
+    newline), claimed first: lines another layer has already pinned (the
+    shield's embedded-request layer and its AI check).
     """
     if not isinstance(text, str) or not text:
         return text, ()
@@ -476,6 +481,9 @@ def strip_lines(text: str) -> tuple[str, tuple[str, ...]]:
             current[:] = [here, start, end]
         flush()
 
+    for rule, first, last in extra:
+        if 0 <= first <= last < count:
+            claim(rule, first, last)
     # Multi-line HTML comments first, as one unit.
     sweep("hidden_html_comment", lambda t, p: _html_comment(None, t, p))
     for rule, severity, pattern in _RULES:

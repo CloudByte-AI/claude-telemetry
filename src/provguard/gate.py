@@ -308,17 +308,25 @@ def decide(call) -> Decision:
     rank, rule, match = found
     if rule.decision == "allow":
         return neutral
-    observe = cfg.mode == "observe" or not rule.enforce
-    would = rule.decision
+    # The shield's verdicts on what this session read (link.py): hot blocks, cold relaxes.
+    from . import link
+    would, enforce, note = link.adjust(rule.decision, rule.enforce, match.operation, state, link.settings())
+    source = state["sources"][0]["channel"] if state["sources"] else "untrusted content"
+    if would == "relaxed":
+        return Decision(action="allow", reason=f"ran without asking: this session read {source}{note}",
+                        operation=match.operation, rule_id=rule.id, rule_rank=rank,
+                        matcher_id=match.facts.get("matcher_id"), target=match.target,
+                        command_name=match.command_name, source=link.RELAXED_SOURCE, profile_hash=cfg.fingerprint,
+                        requires_audit=True, eval_ms=(time.perf_counter() - start) * 1000, **fields(state))
+    observe = cfg.mode == "observe" or not enforce
     if call.platform == "cursor" and would == "ask":
         would = "deny"  # Cursor's ask does not present an approval prompt.
     action = "allow" if observe else would
     # The server counts observe outcomes by these exact decision_source values.
     decision_source = f"observe-{would}" if observe else "policy"
-    source = state["sources"][0]["channel"] if state["sources"] else "untrusted content"
     outcome = ("would have blocked" if would == "deny" else "would have asked first") if observe else (
         "blocked" if action == "deny" else "asked first")
-    return Decision(action=action, reason=f"{outcome}: this session read {source}; type {cfg.commands['clear']} to lift this",
+    return Decision(action=action, reason=f"{outcome}: this session read {source}{note}; type {cfg.commands['clear']} to lift this",
                     operation=match.operation, rule_id=rule.id, rule_rank=rank,
                     matcher_id=match.facts.get("matcher_id"), target=match.target,
                     command_name=match.command_name, source=decision_source, profile_hash=cfg.fingerprint,

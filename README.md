@@ -540,6 +540,57 @@ Limits on Cursor:
 - Cursor's Read output carries the file's size, not its content, so the
   detector cannot scan it; the taint still applies.
 
+### Content shield
+
+The taint rules above decide by where content came from. The content shield
+(`src/shield/`) decides by what it says: it screens each tool result (web
+pages, MCP answers, files, command output) for instructions aimed at the agent,
+before the model reads it. It uses the same detector (`src/provguard/detector.py`)
+plus a plain-language request finder, and optionally an AI check for uncertain
+snippets at a URL the policy names.
+
+Its policy is `~/.cloudbyte/shield/policy.json` (the format is in
+`src/shield/policy.py`). With no file the shield is off;
+`CLOUDBYTE_SHIELD_DISABLED=1` switches it off. In `observe` it records findings;
+in `enforce` it acts per level: `severe` (sends data out, reads secrets, encoded
+payloads), `injection` (overrides instructions, fake system tags, hidden text) and
+`uncertain`, each set to withhold the result, remove the lines, or warn the agent.
+Cursor cannot replace a tool result, so there every finding is a warning.
+
+**Own content versus outside content.** The shield acts only on outside content:
+web pages and searches, every MCP server (allowlisted or not), network commands,
+files outside the project, installed packages and files a tainted session wrote.
+The developer's own content (the project, their other git repositories, trusted
+folders, their own config, localhost, ordinary command output and instruction
+files) is only ever warned about, never changed: prompt code quotes attacks on
+purpose, and cutting lines from a file the agent may edit would corrupt the edit.
+An admin's explicit `blocked_sources` entry is still withheld. The split is
+provguard's (`channels.is_local`), so both layers agree on what is yours.
+
+**Working with the taint rules.** The shield's verdict on each untrusted read is
+kept on the session's taint (`src/provguard/link.py`), and the gate reads the
+session's heat:
+
+- **hot**: the shield found `injection` or `severe` in outside content the
+  session read. With `escalate_on_injection` (default on), every taint rule that
+  would ask denies instead and record-only rules are enforced. Such a finding
+  taints the session even where the profile trusts that channel (an allowlisted
+  MCP server). Findings in the developer's own content never taint or heat the
+  session: reading your own files never blocks.
+- **cold**: every untrusted read was screened and found clean. With
+  `relax_when_clean` (default on), rules over web search and running scripts let
+  the call run without asking; the event's `decision_source` is `shield-relaxed`.
+  Sending data out, reading secrets, changing agent config and MCP actions are
+  never relaxed.
+- **warm**: anything else (not screened, too large to screen fully, an exempt
+  path, a pasted prompt, an uncertain finding). The taint rules are unchanged.
+
+Both switches are in the shield policy, not the provguard profile, which rejects
+unknown keys. The heat works whenever the shield screens; what it changes is
+still subject to the profile's mode. Claude Code gets one hook answer from both
+(the shield's text first); when the shield acts on a result, provguard leaves its
+own detector warning out.
+
 ---
 
 ## License

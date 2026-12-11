@@ -331,64 +331,138 @@ def _capture_cursor_before(raw: bytes, hook: str) -> None:
         pass
 
 
+def _shield_active() -> bool:
+    """
+    True when the injection shield has a policy on this machine, decided using
+    nothing but `os` (src/shield/policy.py: no file means off), so a machine
+    without the shield pays one stat() per tool call.
+    """
+    if os.environ.get("CLOUDBYTE_SHIELD_DISABLED", "").strip().lower() in _TRUTHY:
+        return False
+    path = os.environ.get("CLOUDBYTE_SHIELD_POLICY") or os.path.join(
+        os.path.expanduser("~"), ".cloudbyte", "shield", "policy.json")
+    return os.path.isfile(path)
+
+
 def _post_tool_use_failure() -> int:
     """
     Claude Code PostToolUseFailure (hooks/capture-hooks.json): a shell command that failed
-    can still have changed files, so its after-snapshot is taken here. Prints nothing,
-    exits 0.
+    can still have changed files, so its after-snapshot is taken here. The injection
+    shield may add a warning about the error text; otherwise prints nothing. Exits 0.
     """
     raw = _read_stdin()
     _capture_edit(raw, failed=True)
-    _provenance_post(raw, failed=True)
+    answer = _defence_post(raw, failed=True)
+    if answer:
+        import json      # only when there is an answer: a quiet call loads nothing more
+        print(json.dumps(answer))
     return 0
 
 
-def _provenance_post(raw: bytes, failed: bool = False) -> None:
+def _provenance_post(raw: bytes, failed: bool = False, screened=None) -> dict | None:
     """
     The injection defence's ingress tracking (src/provguard/post_tool.py): taint the
-    session when this call brought untrusted content in. Only a call that could
-    (fastpath.post_may_taint, stdlib only) loads that code; the rest at most run the
-    state store's daily sweep. Never raises.
+    session when this call brought untrusted content in, with the shield's verdict on
+    it (`screened`, link.py). Only a call that could taint (fastpath.post_may_taint,
+    stdlib only) loads that code, unless the shield flagged it; the rest at most run
+    the state store's daily sweep. Returns provguard's hook answer, or None. Never raises.
     """
+    flagged = (getattr(screened, "level", None) in ("injection", "severe")
+               and bool(getattr(screened, "escalate", False)))
     try:
         from src.provguard import fastpath
-        if not fastpath.post_may_taint(raw):
+        if not flagged and not fastpath.post_may_taint(raw):
             if not fastpath.disabled() and fastpath.sweep_due():
                 from src.provguard.state import StateStore
                 StateStore().maintain()
-            return
+            return None
     except Exception:
         pass
     try:
-        import json
         from src.provguard.post_tool import handle_raw
-        output = handle_raw(raw, failed=failed)
-        if output:
-            print(json.dumps(output))
+        return handle_raw(raw, failed=failed, screen=screened) or None
     except Exception as exc:
         print(f"CloudByte injection defence: ingress tracking failed ({exc!r})", file=sys.stderr)
+        return None
+
+
+def _shield_screen(raw: bytes, failed: bool = False):
+    """The shield's Screened result for this tool result (src/shield/hooks.py), or None.
+    Never raises: a shield failure must never touch the tool call."""
+    if not _shield_active():
+        return None
+    try:
+        import json
+        payload = json.loads(raw.decode("utf-8-sig") or "{}")
+        if not isinstance(payload, dict):
+            return None
+        from src.shield.hooks import screen_claude
+        return screen_claude(payload, failed=failed)
+    except Exception:
+        return None
+
+
+def merge_answers(*answers) -> dict | None:
+    """
+    One hook answer from several: their additionalContext joined in the order
+    given, and the LAST updatedToolOutput (so pass the one that should win
+    last). Claude Code reads a single JSON object from a hook, so two answers
+    printed one after the other would lose both.
+    """
+    parts = [a["hookSpecificOutput"] for a in answers
+             if isinstance(a, dict) and isinstance(a.get("hookSpecificOutput"), dict)]
+    if not parts:
+        return None
+    merged = {"hookEventName": parts[0].get("hookEventName", "PostToolUse")}
+    texts = [p["additionalContext"] for p in parts if p.get("additionalContext")]
+    if texts:
+        merged["additionalContext"] = "\n\n".join(texts)
+    for p in parts:
+        if "updatedToolOutput" in p:
+            merged["updatedToolOutput"] = p["updatedToolOutput"]
+    return {"hookSpecificOutput": merged}
+
+
+def _defence_post(raw: bytes, failed: bool = False) -> dict | None:
+    """
+    The injection defence after a tool call, as ONE hook answer. The shield
+    screens the result first (it can remove or withhold before the model reads
+    it); provguard then taints the session with the shield's verdict on it, so
+    its gate can block harder after a finding or ask less after clean reads
+    (src/provguard/link.py). The shield's replacement wins: it ran on the
+    original output and knows what it removed. Never raises.
+    """
+    screened = _shield_screen(raw, failed)
+    tracked = _provenance_post(raw, failed, screened)
+    # Provguard's taint notice reads first; the shield's replacement, if any, wins.
+    return merge_answers(tracked, getattr(screened, "answer", None))
 
 
 def _post_tool_use() -> int:
     """
     Claude Code PostToolUse: record what an edit tool changed (src/capture/),
-    then record that an asked-about call ran and turn an approved ask into an
-    approval window (src/handlers/post_tool_use.py). It decides nothing, so
-    unlike PreToolUse it never fails closed: whatever goes wrong, it prints
-    nothing and exits 0.
+    screen the result for prompt injection (src/shield/), then record that an
+    asked-about call ran and turn an approved ask into an approval window
+    (src/handlers/post_tool_use.py). It never fails closed: whatever goes wrong,
+    it prints at most the shield's answer and exits 0.
     """
     raw = _read_stdin()
     _capture_edit(raw)
-    _provenance_post(raw)
+    answer = _defence_post(raw)
+    status = 0
     # The two directory listings first: _is_inactive() may read the injection
     # defence profile, and there is almost never a shown ask or a pending approval.
-    if not (_has_shown_asks() or _has_pending_approvals()) or _is_inactive():
-        return 0
-    try:
-        from src.handlers.post_tool_use import handle_post_tool_use
-    except Exception:
-        return 0
-    return handle_post_tool_use(raw)
+    if (_has_shown_asks() or _has_pending_approvals()) and not _is_inactive():
+        try:
+            from src.handlers.post_tool_use import handle_post_tool_use
+            status = handle_post_tool_use(raw)
+        except Exception:
+            status = 0
+    # One JSON answer per hook: the shield and provguard together (_defence_post).
+    if answer:
+        import json      # only when there is an answer: a quiet call loads nothing more
+        print(json.dumps(answer))
+    return status
 
 
 def _model_hook(command: str) -> int:

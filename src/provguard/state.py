@@ -17,6 +17,12 @@ def now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
 
 
+def _screen_flags(source: dict) -> tuple[bool, bool]:
+    """(hot, unclean) for a taint source by its shield verdict, `screen` (link.flags)."""
+    from .link import flags
+    return flags(source.get("screen") if isinstance(source, dict) else None)
+
+
 def _identity(stat) -> tuple | None:
     """A lock file's identity (device and file id), or None where the file system has no file ids."""
     return (stat.st_dev, stat.st_ino) if stat.st_ino else None
@@ -116,7 +122,9 @@ class StateStore:
                 raise ValueError("unreadable marker")
         except (OSError, ValueError):
             source = {"channel": "untrusted content", "at": None}
-        return {"tainted": True, "sources": [source], "tainted_at": source.get("at"), "cleared_at": None}
+        hot, unclean = _screen_flags(source)
+        return {"tainted": True, "sources": [source], "tainted_at": source.get("at"), "cleared_at": None,
+                "hot": hot, "unclean": unclean}
 
     def get(self, session_id: str) -> dict:
         # Serialize retention refresh with writers and the sweeper. A resumed
@@ -176,6 +184,10 @@ class StateStore:
                 if first:
                     data["tainted_at"] = now_iso()
                 data["tainted"] = True
+                # The shield's verdict on this source (src/provguard/link.py), kept past the 20-source cap.
+                hot, unclean = _screen_flags(source)
+                data["hot"] = bool(data.get("hot")) or hot
+                data["unclean"] = (not first and data.get("unclean") is not False) or unclean
                 if len(data["sources"]) < 20:
                     data["sources"].append({**source, "at": now_iso()})
                 self._write(session_id, data)
@@ -190,8 +202,9 @@ class StateStore:
             marker.parent.mkdir(parents=True, exist_ok=True)
             with open(marker, "w", encoding="utf-8") as stream:
                 json.dump(entry, stream, ensure_ascii=True, default=str)
+            hot, unclean = _screen_flags(entry)
             return {"tainted": True, "sources": [entry], "tainted_at": entry["at"], "cleared_at": None,
-                    "_first_taint": first}
+                    "hot": hot, "unclean": unclean, "_first_taint": first}
 
     def clear(self, session_id: str) -> dict:
         with self._lock(session_id):
@@ -201,7 +214,7 @@ class StateStore:
                 # The developer's way out must work on a corrupt or unreadable file.
                 logging.getLogger(__name__).warning("session state unreadable; replacing it: %s", exc)
                 data = {"tainted": False, "sources": [], "tainted_at": None, "cleared_at": None}
-            data.update(tainted=False, sources=[], cleared_at=now_iso())
+            data.update(tainted=False, sources=[], cleared_at=now_iso(), hot=False, unclean=False)
             self._write(session_id, data)
             self.marker(session_id).unlink(missing_ok=True)
             return data

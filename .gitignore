@@ -46,6 +46,7 @@ DESIGN.md
 context/
 tests/*
 !tests/provguard/
+!tests/shield/
 .tmp/
 src/guardrails/profiles/*.cache.json
 !tests/test_scan_cli.py
