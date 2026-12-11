@@ -131,6 +131,10 @@ class Turn:
     blocked: bool = False                         # a hook blocked the prompt: it never ran
     later_opener_seen: bool = False
     final_pending: bool = False                   # ended, but its final reply is not in the file yet
+    # What the prompt attached (USER_PROMPT.attachments): {"type": "file" | "directory",
+    # "file_path"} for its `@` mentions, {"type": "image" | "document", "media_type"} for
+    # pasted ones. Never content.
+    attachments: List[Dict[str, Any]] = field(default_factory=list)
 
     @property
     def final(self) -> Optional[AssistantMsg]:

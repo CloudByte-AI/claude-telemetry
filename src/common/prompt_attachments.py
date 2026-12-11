@@ -114,7 +114,9 @@ def find_mentions(prompt: str) -> List[str]:
     found = []
     for match in _MENTION.finditer(prompt):
         token = match.group(1) if match.group(1) is not None else match.group(2)
-        token = _LINE_RANGE.sub("", token.strip())
+        token = token.strip()
+        if _LINE_RANGE.search(token.rstrip(_TRAILING)):        # `@a.py#L2-3.`: the range, then punctuation
+            token = _LINE_RANGE.sub("", token.rstrip(_TRAILING))
         if not token or (":" in token and not _DRIVE.match(token) and not _SLASH_DRIVE.match(token)):
             continue                                        # empty, or an MCP resource
         found.append(token)
@@ -160,10 +162,17 @@ def _label(name: str) -> str:
     return f'@"{name}"' if any(c.isspace() for c in name) else f"@{name}"
 
 
-def _existing_file(name: str, cwd: Optional[str]) -> Optional[Tuple[str, str]]:
-    """(the name as it resolved, the file's real path), or None. Sentence punctuation after a
-    mention is tried first without it (Windows also opens `b.py.` as `b.py`)."""
+def mention_targets(name: str, cwd: Optional[str]) -> List[str]:
+    """The paths a mention can name (as written, and without sentence punctuation), absolute
+    and normalised for comparison (os.path.normcase); the files need not exist."""
+    return [os.path.normcase(os.path.normpath(path)) for _, path in _candidates(name, cwd)]
+
+
+def _candidates(name: str, cwd: Optional[str]) -> List[Tuple[str, str]]:
+    """(the name, its absolute path) for the name without sentence punctuation, then as written
+    (Windows also opens `b.py.` as `b.py`). Relative names need `cwd`."""
     stripped = name.rstrip(_TRAILING)
+    out = []
     for candidate in ((stripped, name) if stripped != name else (name,)):
         if not candidate:
             continue
@@ -173,6 +182,13 @@ def _existing_file(name: str, cwd: Optional[str]) -> Optional[Tuple[str, str]]:
             if not cwd:
                 continue
             path = os.path.join(cwd, path)
+        out.append((candidate, path))
+    return out
+
+
+def _existing_file(name: str, cwd: Optional[str]) -> Optional[Tuple[str, str]]:
+    """(the name as it resolved, the file's real path), or None."""
+    for candidate, path in _candidates(name, cwd):
         if os.path.isfile(path):
             return candidate, os.path.realpath(path)
     return None

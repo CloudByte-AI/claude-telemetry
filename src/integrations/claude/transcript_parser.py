@@ -30,6 +30,7 @@ for drift detection), and a missing field degrades one value, never the read.
 
 import bisect
 import hashlib
+import os
 import re
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
@@ -96,6 +97,10 @@ _HOOK_COMMAND = re.compile(r"-m\s+(src\.(?:main|hook_entry|cursor\.main))((?:\s+
 # (measured, Claude Code 2.1.335). This plugin's status messages -> the command they stand for;
 # kept equal to the hooks files by a contract test.
 HOOK_STATUS_MESSAGES = {"CloudByte: checking guardrails...": "src.hook_entry claude"}
+# Attachment records Claude Code adds for a prompt's `@` mentions -> the type stored.
+_MENTION_ATTACHMENTS = {"file": "file", "already_read_file": "file", "directory": "directory"}
+_MAX_ATTACHMENT_CHAIN = 500        # attachment records walked from one prompt line
+
 _HOOK_OUTCOMES = {
     "hook_success": "success",
     "hook_non_blocking_error": "error",
@@ -174,6 +179,8 @@ class _Builder:
         self.main_turn_ids: Set[str] = set()                # prompt ids the main conversation carries
         self.stop_summary_runs: Dict[Tuple[Any, str], str] = {}   # (toolUseID, command) -> run id
         self.stop_attachment_runs: Set[Tuple[Any, str]] = set()
+        self.attachment_children: Dict[str, List[str]] = {}    # record uuid -> attachment records chained to it
+        self.mention_attachments: Dict[str, Dict[str, Any]] = {}  # attachment uuid -> a file or folder record
         self.local_command_records: List[Dict[str, Any]] = []
         self.workflow_launches: Dict[str, ToolCall] = {}   # workflow run id -> its launching call
         self.saw_system_local_command = False
@@ -472,6 +479,11 @@ class _Builder:
         if not isinstance(att, dict):
             return
         att_type = att.get("type") or ""
+        uid, parent = rec.get("uuid"), rec.get("parentUuid")
+        if isinstance(uid, str) and isinstance(parent, str):
+            self.attachment_children.setdefault(parent, []).append(uid)
+            if att_type in _MENTION_ATTACHMENTS:
+                self.mention_attachments[uid] = att
         if att_type == "queued_command":
             cls = kinds.classify_queued_command(att)
             pid = self.chain_pid(rec) or running_pid
@@ -692,9 +704,47 @@ class _Builder:
                     run.tool_use_ids.append(tool.tool_use_id)
 
         self.mark_blocked_turns()      # after every message is on its turn: a turn that ran is never blocked
+        self.link_prompt_attachments()
         self.close_turns()
         self.assign_roles()
         self.finish_agents()
+
+    def link_prompt_attachments(self) -> None:
+        """What each prompt attached (Turn.attachments): pasted images and documents (their
+        type and media type), then the files and folders Claude Code added for its `@` mentions:
+        the attachment records chained from the prompt line whose path a mention in the prompt
+        names. Files Claude Code restores after a compaction chain from the summary, and no
+        mention names them."""
+        from src.common.prompt_attachments import find_mentions, mention_targets
+        for turn in self.model.turns.values():
+            opener = turn.opener
+            if not isinstance(opener, dict):
+                continue
+            message = opener.get("message") if isinstance(opener.get("message"), dict) else {}
+            content = message.get("content")
+            found: List[Dict[str, Any]] = []
+            for block in content if isinstance(content, list) else []:
+                if isinstance(block, dict) and block.get("type") in ("image", "document"):
+                    source = block.get("source") if isinstance(block.get("source"), dict) else {}
+                    media = source.get("media_type")
+                    found.append({"type": block["type"], "media_type": media if isinstance(media, str) else None})
+            cwd = opener.get("cwd") if isinstance(opener.get("cwd"), str) else None
+            targets = {t for name in find_mentions(kinds.content_text(content)) for t in mention_targets(name, cwd)}
+            if targets and isinstance(opener.get("uuid"), str):
+                queue, seen = [opener["uuid"]], set()
+                while queue and len(seen) < _MAX_ATTACHMENT_CHAIN:
+                    for child in self.attachment_children.get(queue.pop(0), []):
+                        if child in seen:
+                            continue
+                        seen.add(child)
+                        queue.append(child)
+                        att = self.mention_attachments.get(child)
+                        path = (att.get("filename") or att.get("path")) if att else None
+                        if isinstance(path, str) and os.path.normcase(os.path.normpath(path)) in targets:
+                            entry = {"type": _MENTION_ATTACHMENTS[att["type"]], "file_path": path}
+                            if entry not in found:
+                                found.append(entry)
+            turn.attachments = found
 
     def link_workflow_agents(self) -> None:
         """A workflow agent's records carry whichever main prompt id was current when each was

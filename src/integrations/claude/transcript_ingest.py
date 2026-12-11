@@ -94,6 +94,13 @@ def _tool_json(value: Any) -> str:
     return json.dumps(json.dumps(value))
 
 
+def _attachments_json(turn) -> Optional[str]:
+    """USER_PROMPT.attachments for a turn: a JSON array of what the prompt attached (the shape
+    Cursor rows use, `{type, file_path}`, plus `{type, media_type}` for pasted images and
+    documents), or None when it attached nothing."""
+    return json.dumps(turn.attachments) if getattr(turn, "attachments", None) else None
+
+
 class _Ingest:
     def __init__(self, model: SessionModel, session_id: str, conn, cwd: Optional[str],
                  transcript_path: Optional[str], replace_finals: Iterable[str] = ()):
@@ -148,7 +155,8 @@ class _Ingest:
             "uuid": opener.get("uuid"),
             "entrypoint": opener.get("entrypoint"), "client_version": opener.get("version"),
             "mode": opener.get("permissionMode"), "parent_uuid": opener.get("parentUuid"),
-            "input_kind": turn.kind, "command_name": turn.command_name, "link_method": link})
+            "input_kind": turn.kind, "command_name": turn.command_name, "link_method": link,
+            "attachments": _attachments_json(turn)})
 
     def may_create(self, turn: Turn) -> bool:
         """Whether the transcript may create a row for a turn no hook stored. Only a turn that

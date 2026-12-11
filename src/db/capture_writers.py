@@ -120,7 +120,8 @@ def bind_prompt(cur: sqlite3.Cursor, prompt_id: str, jsonl_prompt_id: str, link_
                 (jsonl_prompt_id, link_method, prompt_id, link_method))
 
 
-_PROMPT_FILL = ("uuid", "entrypoint", "client_version", "mode", "git_branch", "parent_uuid", "link_method")
+_PROMPT_FILL = ("uuid", "entrypoint", "client_version", "mode", "git_branch", "parent_uuid", "link_method",
+                "attachments")
 _PROMPT_LATEST = ("input_kind", "command_name")
 
 
