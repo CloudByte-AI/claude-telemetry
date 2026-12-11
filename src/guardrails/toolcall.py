@@ -46,6 +46,7 @@ ALL_KINDS = frozenset({
 WRITE_KINDS = frozenset({KIND_WRITE, KIND_EDIT, KIND_DELETE})
 
 _URL = re.compile(r"\b(?:https?|ftp|ssh|git|s3|gs)://([^\s/'\"<>|]+)", re.IGNORECASE)
+_AUTHORITY_END = re.compile(r"[?#\\]")
 _SCP_TARGET = re.compile(r"\b(?:[\w.\-]+@)([A-Za-z0-9.\-]+\.[A-Za-z]{2,}|\d{1,3}(?:\.\d{1,3}){3}):")
 # Lexical path resolution lives in src/common (security scanning uses it too);
 # re-exported here, where guardrails code and tests import it from.
@@ -62,7 +63,14 @@ def extract_hosts(text: str) -> tuple[str, ...]:
         return ()
     found: dict[str, None] = {}
     for match in _URL.finditer(text):
-        host = match.group(1).split("@")[-1].split(":")[0].lower()
+        # The authority ends at `? # \` before userinfo is looked for:
+        # `https://evil.example?d=x@github.com/` goes to evil.example.
+        host_port = _AUTHORITY_END.split(match.group(1), 1)[0].rpartition("@")[2]
+        if host_port.startswith("["):
+            close = host_port.find("]")
+            host = host_port[1:close].lower() if close > 0 else ""
+        else:
+            host = host_port.partition(":")[0].lower()
         if host:
             found.setdefault(host, None)
     for match in _SCP_TARGET.finditer(text):

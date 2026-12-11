@@ -53,7 +53,6 @@ _RESERVED: tuple[tuple[str, str, str, tuple[str, ...], str, str], ...] = (
     ("infra.secrets.access", "infra", "Reads infrastructure secrets", _SHELL, "ask", "warn"),
     ("infra.docker.prune", "infra", "Prunes container images, volumes or networks", _SHELL, "allow", "warn"),
     # ── net ───────────────────────────────────────────────────────────────
-    ("net.download", "net", "Downloads content from a remote host", _SHELL, "allow", "info"),
     ("net.egress.unknown", "net", "Connects to a host not seen before", _SHELL, "allow", "warn"),
     ("net.scan", "net", "Scans hosts or ports", _SHELL, "ask", "warn"),
     # ── db ────────────────────────────────────────────────────────────────

@@ -355,6 +355,21 @@ def handle_user_prompt():
         # ── Read hook data ───────────────────────────────────────────────────
         hook_data = read_stdin_data()
 
+        # Consume provenance commands before logging, recovery, audit drain,
+        # security scanning or USER_PROMPT writes.
+        _prompt_text = fix_text(extract_user_text_from_hook_data(hook_data))
+        try:
+            from src.provguard.prompt import handle_prompt as _provenance_prompt
+            _provenance_output = _provenance_prompt(hook_data, _prompt_text)
+        except Exception as exc:
+            logger.warning(f"Prompt provenance unavailable; other security checks continue: {exc}")
+            _provenance_output = ({"decision": "block", "suppressOriginalPrompt": True,
+                                   "reason": "CloudByte injection defence: command consumed; check unavailable."}
+                                  if _prompt_text in ("#cloudbyte-clear", "#cloudbyte-status") else None)
+        if _provenance_output is not None:
+            print(json.dumps(_provenance_output))
+            return
+
         # The payload's envelope (content hashed, never stored) and its field fingerprint.
         from src.integrations.claude.hook_payloads import record as record_hook_payload
         record_hook_payload("UserPromptSubmit", hook_data)

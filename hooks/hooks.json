@@ -15,7 +15,7 @@
     ],
     "PreToolUse": [
       {
-        "matcher": "Bash|PowerShell|Write|Edit|NotebookEdit|Read|WebFetch|WebSearch|mcp__.*",
+        "matcher": "Bash|PowerShell|Write|Edit|NotebookEdit|Read|Glob|Grep|WebFetch|WebSearch|mcp__.*",
         "hooks": [
           {
             "type": "command",
@@ -28,7 +28,17 @@
     ],
     "PostToolUse": [
       {
-        "matcher": "Bash|PowerShell|Write|Edit|NotebookEdit|Read|WebFetch|WebSearch|mcp__.*",
+        "matcher": "Bash|PowerShell|Write|Edit|NotebookEdit|Read|Glob|Grep|WebFetch|WebSearch|mcp__.*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "uv run -q --no-sync --directory \"${CLAUDE_PLUGIN_ROOT}\" -m src.hook_entry claude post_tool_use",
+            "timeout": 10
+          }
+        ]
+      },
+      {
+        "matcher": "ReadMcpResourceTool|ListMcpResourcesTool",
         "hooks": [
           {
             "type": "command",

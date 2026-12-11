@@ -50,8 +50,8 @@ def check_prompt(hook_data: dict, prompt_text: str, *, session_id: Optional[str]
             return outcome
 
         def read_rules(fs):
-            from src.hook_entry import _is_inactive            # the no-profile fast path, stdlib only
-            if _is_inactive():
+            from src.hook_entry import _guardrails_inactive    # the no-profile fast path, stdlib only
+            if _guardrails_inactive():
                 return None
             from src.guardrails.attachments import read_rules as decide
             from src.handlers.pre_tool_use import normalise

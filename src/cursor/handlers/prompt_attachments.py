@@ -69,8 +69,8 @@ def check_prompt(hook_data: dict, prompt_text: str, *, session_id: Optional[str]
                         session_root=roots[0] if roots else cwd)
 
         def read_rules(fs):
-            from src.hook_entry import _is_inactive            # the no-profile fast path, stdlib only
-            if _is_inactive():
+            from src.hook_entry import _guardrails_inactive    # the no-profile fast path, stdlib only
+            if _guardrails_inactive():
                 return None
             from src.cursor.handlers.guardrails import HookSpec, normalise
             from src.guardrails.attachments import read_rules as decide

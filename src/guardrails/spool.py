@@ -22,6 +22,8 @@ import json
 import os
 import time
 import uuid
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -38,9 +40,51 @@ MAX_SPOOL_FILES = 5000
 # A temp file older than this was abandoned by a writer that died mid-write.
 STALE_TEMP_SECONDS = 300
 
+# Injection-defence (provguard) events wait in their own folder until the sync
+# agent can upload module metadata (it writes AGENT_CAPABLE_MARKER). Until then
+# the drain never reads them, and their own, smaller cap applies, so held rows
+# can neither crowd out Guardrails events nor be re-parsed by every drain.
+HELD_DIRNAME = "provguard"
+MAX_HELD_FILES = 2000
+AGENT_CAPABLE_MARKER = ".agent-capable"
+
 
 def spool_dir() -> Path:
     return get_guardrails_dir() / SPOOL_DIRNAME
+
+
+def held_dir() -> Path:
+    return spool_dir() / HELD_DIRNAME
+
+
+def agent_capable() -> bool:
+    """Whether the sync agent uploads provguard rows (~/.cloudbyte/provguard/.agent-capable). Never raises."""
+    try:
+        return (get_guardrails_dir().parent / "provguard" / AGENT_CAPABLE_MARKER).is_file()
+    except Exception:
+        return False
+
+
+# Set by the drain while the agent cannot take provguard rows: readers that do
+# not say otherwise then leave the held folder unread. A context variable, not
+# an argument, so the drain's read stays `read_batch()`.
+_held_hidden: ContextVar[bool] = ContextVar("cloudbyte_spool_held_hidden", default=False)
+
+
+@contextmanager
+def held_rows_hidden(hidden: bool = True):
+    """Within this block, read_batch() and remove_unreadable() skip the held folder when `hidden`."""
+    token = _held_hidden.set(hidden)
+    try:
+        yield
+    finally:
+        _held_hidden.reset(token)
+
+
+def _directories(held: bool | None) -> list[Path]:
+    if held is None:
+        held = not _held_hidden.get()
+    return [spool_dir(), held_dir()] if held else [spool_dir()]
 
 
 def _session_root(call) -> str | None:
@@ -110,6 +154,11 @@ def _row(decision, call) -> dict:
         "user_decision": "remembered" if getattr(decision, "remembered", False) else None,
         "eval_ms": decision.eval_ms,
         "timestamp": datetime.now(timezone.utc).isoformat(),
+        "module": decision.module,
+        "session_tainted": decision.session_tainted,
+        "taint_source": decision.taint_source,
+        "tainted_at": decision.tainted_at,
+        "findings": list(decision.findings) if decision.findings else None,
     }
 
 
@@ -119,9 +168,19 @@ def append_event(decision, call) -> bool:
 
     Never raises: an audit failure must never affect the tool call.
     """
+    if decision.module_decisions:
+        # Adapters still record once, including HTTP and Cursor transports.
+        # Unwrap before recursing so every module gets exactly one row.
+        from dataclasses import replace
+        outcomes = [append_event(replace(d, module_decisions=(),
+                                        prompted=d.prompted and (d.action != "ask" or
+                                            (decision.action == "ask" and not decision.remembered and call.remembers_approvals))), call)
+                    for d in decision.module_decisions]
+        return all(outcomes)
     temporary = None
     try:
-        directory = spool_dir()
+        held = getattr(decision, "module", "guardrails") == "provguard"
+        directory = held_dir() if held else spool_dir()
         directory.mkdir(parents=True, exist_ok=True)
         row = _row(decision, call)
 
@@ -138,7 +197,7 @@ def append_event(decision, call) -> bool:
         os.replace(temporary, final)       # atomic within one directory
         temporary = None
 
-        _enforce_cap(directory)
+        _enforce_cap(directory, MAX_HELD_FILES if held else MAX_SPOOL_FILES)
         return True
     except Exception:
         if temporary is not None:
@@ -153,31 +212,38 @@ def has_events() -> bool:
     """
     Whether anything is waiting to be drained. Cheap (one directory listing,
     no imports), so a hook can skip the drain - and its database work -
-    when the spool is empty. Never raises.
+    when the spool is empty. Never raises. Held provguard events count only
+    once the agent can take them.
     """
     try:
-        return any(spool_dir().glob(f"*{EVENT_SUFFIX}"))
+        if any(spool_dir().glob(f"*{EVENT_SUFFIX}")):
+            return True
+        return agent_capable() and any(held_dir().glob(f"*{EVENT_SUFFIX}"))
     except Exception:
         return False
 
 
-def read_batch() -> list[tuple[Path, dict]]:
+def read_batch(held: bool | None = None) -> list[tuple[Path, dict]]:
     """
     Every spooled event with the file it came from, oldest first. Never raises.
 
     The path lets the drain delete exactly what it wrote to the database.
     Unparseable files are skipped here; remove_unreadable() deletes them.
+    Held provguard rows are included unless `held=False`, or (by default)
+    inside held_rows_hidden(), which the drain uses while the agent cannot
+    take them yet.
     """
     batch: list[tuple[Path, dict]] = []
 
-    directory = spool_dir()
-    if not directory.exists():
-        return batch
-
-    try:
-        files = sorted(directory.glob(f"*{EVENT_SUFFIX}"))
-    except Exception:
-        return batch
+    files: list[Path] = []
+    for directory in _directories(held):
+        try:
+            if directory.exists():
+                files.extend(directory.glob(f"*{EVENT_SUFFIX}"))
+        except Exception:
+            continue
+    # Names start with the write time, so a name sort is chronological across both folders.
+    files.sort(key=lambda path: path.name)
 
     for path in files:
         try:
@@ -201,53 +267,77 @@ def remove(paths) -> None:
             pass
 
 
-def remove_unreadable() -> int:
+def remove_unreadable(held: bool | None = None) -> int:
     """
     Delete event files that will never parse, plus abandoned temp files.
 
     Returns how many were removed. A temp file counts as abandoned only once it
     is old enough that no live writer could still be about to rename it.
+    The held provguard folder is skipped exactly when read_batch() skips it.
     """
-    directory = spool_dir()
-    if not directory.exists():
-        return 0
-
     removed = 0
     now = datetime.now(timezone.utc).timestamp()
-    try:
-        for path in directory.glob(f"*{EVENT_SUFFIX}"):
-            try:
-                json.loads(path.read_text(encoding="utf-8"))
-            except Exception:
+    for directory in _directories(held):
+        if not directory.exists():
+            continue
+        try:
+            for path in directory.glob(f"*{EVENT_SUFFIX}"):
                 try:
-                    os.remove(path)
-                    removed += 1
+                    json.loads(path.read_text(encoding="utf-8"))
+                except Exception:
+                    try:
+                        os.remove(path)
+                        removed += 1
+                    except Exception:
+                        pass
+            for path in directory.glob(f"*{TEMP_SUFFIX}"):
+                try:
+                    if now - path.stat().st_mtime > STALE_TEMP_SECONDS:
+                        os.remove(path)
+                        removed += 1
                 except Exception:
                     pass
-        for path in directory.glob(f"*{TEMP_SUFFIX}"):
-            try:
-                if now - path.stat().st_mtime > STALE_TEMP_SECONDS:
-                    os.remove(path)
-                    removed += 1
-            except Exception:
-                pass
-    except Exception:
-        pass
+        except Exception:
+            pass
     return removed
 
 
+def hold(paths) -> None:
+    """
+    Move provguard rows written by an older plugin into the shared spool over
+    to the held folder, so later drains stop parsing them. Never raises.
+    """
+    moved = False
+    for path in paths:
+        try:
+            directory = held_dir()
+            directory.mkdir(parents=True, exist_ok=True)
+            os.replace(path, directory / Path(path).name)
+            moved = True
+        except Exception:
+            pass
+    if moved:
+        _enforce_cap(held_dir(), MAX_HELD_FILES)
+
+
 def clear() -> None:
-    """Remove every spooled event. Never raises. Tests and resets only."""
-    remove(path for path, _ in read_batch())
-    remove_unreadable()
+    """Remove every spooled event, held ones included. Never raises. Tests and resets only."""
+    remove(path for path, _ in read_batch(held=True))
+    remove_unreadable(held=True)
 
 
-def _enforce_cap(directory: Path) -> None:
-    """Drop the oldest events once the spool exceeds MAX_SPOOL_FILES."""
+def _enforce_cap(directory: Path, limit: int = MAX_SPOOL_FILES) -> None:
+    """
+    Drop the oldest events once `directory` holds more than `limit`. Runs after
+    every append, so it lists names only (no Path objects) and sorts only when
+    something must go: a held folder at its cap holds thousands of files.
+    """
     try:
-        files = sorted(directory.glob(f"*{EVENT_SUFFIX}"))
-        excess = len(files) - MAX_SPOOL_FILES
+        with os.scandir(directory) as entries:
+            names = [entry.name for entry in entries if entry.name.endswith(EVENT_SUFFIX)]
+        excess = len(names) - limit
         if excess > 0:
-            remove(files[:excess])
+            names.sort()
+            remove(os.path.join(directory, name) for name in names[:excess])
     except Exception:
         pass

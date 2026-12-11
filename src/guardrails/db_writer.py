@@ -102,8 +102,9 @@ INSERT OR IGNORE INTO TOOL_GUARDRAIL_EVENT (
     evidence, command_name, tool_input_hash, action,
     alert_level, decision_source,
     user_decision, eval_ms, timestamp,
-    policy_scope, workspace_root, session_root
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    policy_scope, workspace_root, session_root,
+    module, session_tainted, taint_source, tainted_at, findings
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 """
 
 
@@ -130,8 +131,21 @@ def drain(conn=None, tool_hashers: Mapping[str, ToolHasher] | None = None,
     file is deleted only once its row is committed, and only files read at the
     start are candidates, so an event written mid-drain is never touched.
     """
-    batch = spool.read_batch()
-    spool.remove_unreadable()
+    # An older agent does not upload module metadata. Sibling events wait in
+    # their own capped folder (spool.held_dir), unread, until a capable agent
+    # has initialized its event cursor and written the marker. Existing
+    # Guardrails asks still resolve even when every new row is held.
+    capable = spool.agent_capable()
+    with spool.held_rows_hidden(not capable):
+        batch = spool.read_batch()
+        spool.remove_unreadable()
+    if not capable:
+        # Rows an earlier build wrote into the shared spool: move them to the
+        # held folder so later drains stop parsing them.
+        legacy = [path for path, row in batch if row.get("module") == "provguard"]
+        if legacy:
+            spool.hold(legacy)
+            batch = [(path, row) for path, row in batch if row.get("module") != "provguard"]
 
     try:
         from src.db.manager import get_db_connection
@@ -229,6 +243,11 @@ def _values(row: dict, user_decision: str | None) -> tuple:
         row.get("policy_scope"),
         row.get("workspace_root"),
         row.get("session_root"),
+        row.get("module"),
+        row.get("session_tainted"),
+        row.get("taint_source"),
+        row.get("tainted_at"),
+        json.dumps(row["findings"]) if row.get("findings") is not None else None,
     )
 
 
