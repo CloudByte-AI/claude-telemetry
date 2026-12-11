@@ -17,7 +17,7 @@ row already stored under its id: the record of a call that ran is kept.
 import json
 
 from src.common.logging import get_logger, setup_logging
-from src.cursor.handlers.post_tool_use import write_tool_row
+from src.cursor.handlers.post_tool_use import defence_context, merge_context, write_tool_row
 from src.cursor.utils.hook_io import debug, read_stdin_json
 from src.cursor.utils.paths import get_cursor_logs_dir
 from src.cursor.utils.tool_failures import failure_output
@@ -31,8 +31,11 @@ def handle_post_tool_use_failure() -> None:
     setup_logging(log_to_file=True, log_to_console=False, log_dir=get_cursor_logs_dir())
     logger.info("=== Cursor PostToolUseFailure Handler ===")
 
+    output: dict = {}
     try:
         hook_data = read_stdin_json()
+        # A failed call's error text still reaches the model, so it is ingress too.
+        output = merge_context(output, defence_context(hook_data, failed=True))
         logger.info(f"postToolUseFailure full payload: {json.dumps(hook_data, default=str)}")
 
         # repr: Cursor's ids can hold a line break, which would split the log line.
@@ -45,4 +48,4 @@ def handle_post_tool_use_failure() -> None:
         debug(f"ERROR - {e}")
         logger.error(f"Error in Cursor PostToolUseFailure handler: {e}", exc_info=True)
 
-    print(json.dumps({}))
+    print(json.dumps(output))

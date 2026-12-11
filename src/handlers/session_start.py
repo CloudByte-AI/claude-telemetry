@@ -282,12 +282,16 @@ def handle_session_start():
             logger.info(f"OBS instruction length: {len(OBS_INSTRUCTION)} characters")
             logger.info(f"Instruction preview: {OBS_INSTRUCTION[:100]}...")
 
+            additional_context = OBS_INSTRUCTION
+            shield_warning = _shield_instructions(hook_data)
+            if shield_warning:
+                additional_context = f"{OBS_INSTRUCTION}\n\n{shield_warning}"
             output_data = {
                 "status": "success",
                 "session_id": result.get("session_id"),
                 "hookSpecificOutput": {
                     "hookEventName": "SessionStart",
-                    "additionalContext": OBS_INSTRUCTION
+                    "additionalContext": additional_context
                 }
             }
             # Shown to the user, not Claude: additionalContext would only tell
@@ -320,3 +324,20 @@ def main():
 
 if __name__ == "__main__":
     main()
+
+
+def _shield_instructions(hook_data) -> str | None:
+    """
+    The injection shield's warning about the instruction files this session
+    loads (CLAUDE.md, rules), or None. They cannot be rewritten, so a finding is
+    recorded and, in enforce mode, the model is told. Never raises.
+    """
+    try:
+        from src.hook_entry import _shield_active
+        if not _shield_active():
+            return None
+        from src.shield.hooks import scan_instructions
+        return scan_instructions(hook_data if isinstance(hook_data, dict) else {})
+    except Exception as e:
+        logger.warning(f"Injection shield instruction scan skipped: {e}")
+        return None

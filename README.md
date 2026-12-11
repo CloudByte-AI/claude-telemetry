@@ -344,6 +344,255 @@ Installer and uninstaller options are documented in the comment header of each s
 
 ---
 
+## Injection defence
+
+Injection defence tracks untrusted content in each coding session, independently
+of Guardrails. It ships in `observe` mode: rules record what would have been
+blocked or asked first, while preserving the normal permission flow. It reads
+local files and uses the existing local audit spool.
+
+The managed profile is `~/.cloudbyte/provguard/profile.yaml`. Copy
+`src/provguard/profiles/default.yaml` there to customize it. Set `mode` to `off`,
+`observe` or `enforce`; an invalid profile falls back to the shipped observe
+rules and logs an error. `CLOUDBYTE_PROVGUARD_DISABLED=1` switches the module off.
+The Guardrails switch does not switch injection defence off.
+
+**Centrally managed profile.** An organisation's policy tool may write this file
+for you. It then carries the ownership marker `ui_managed: {by: <manager>}` (block
+or flow style), which the loader accepts in exactly that shape and which never
+affects a decision. Every other key stays strict. The profile's fingerprint (the
+`profile_hash` on each event) is the Guardrails one: `ui_` keys left out, then
+`json.dumps(sort_keys=True)`, sha256, first 16 hex characters. A central tool can
+compute the same value for the file it rendered.
+
+Unlisted MCP results, web results, external file reads, network downloads, and
+tagged pastes with high detector findings taint a session. A server named in the
+merged Guardrails `mcp_allowlist` does not taint it. Detector findings warn;
+blocking comes from taint rules in enforce mode.
+
+**What does not taint**, because it carries no third-party text (measured on
+recorded tool calls, 2026-12-09):
+
+- files the agent wrote for itself in folders tied to the agent: Claude Code's
+  temp folder (`<temp>/claude/…`, `/tmp/claude-<uid>/…`: scratchpad and
+  background-task output), its spilled tool results for the same session
+  (`~/.claude/projects/<p>/<session>/tool-results/`), plan files
+  (`~/.claude/plans/`, `~/.cursor/plans/`) and Cursor's spilled tool output
+  (`~/.cursor/projects/<p>/agent-tools/`). Memory, transcripts and Cursor's
+  `mcps/` and `terminals/` still taint;
+- fetches whose every host is this machine (`localhost`, `*.localhost`,
+  loopback, `0.0.0.0`, `host.docker.internal`), by the shell or WebFetch. A
+  private address on the local network is someone else's machine and still
+  taints. Uploads, WebFetch and download-and-run on this machine are not rule
+  hits either;
+- `git pull`, `fetch` and `ls-remote` (refs and a diffstat), and `git clone`
+  of a path already on this machine. `git clone` of a remote and
+  `submodule update` still taint;
+- files inside any git working tree on this machine: the developer's other
+  repositories, as trusted as the workspace (itself a checkout). The marker
+  must be real (a `.git` folder holding `HEAD`, or a `.git` file starting
+  `gitdir:`); a repository at the home folder or a drive root does not count,
+  and neither do `Downloads` or installed-package folders;
+- the developer's own configuration in the home folder (`~/.aws/`, `~/.kube/`,
+  `~/.config/`, `~/.cloudbyte/`, shell rc files, `~/.gitconfig`,
+  `~/.claude/settings*.json`, `~/.claude/CLAUDE.md`, `~/.cursor/*.json` and
+  similar). Caches, plugins and other sessions' transcripts still taint;
+- Claude Code's memory files (`~/.claude/projects/<p>/memory/`), except one a
+  tainted session wrote or edited: the gate marks it (an empty file under
+  `~/.cloudbyte/provguard/tainted-files/`, named by the hash of its path) and
+  it taints whoever reads it next. Writing memory is never blocked;
+- files the same shell call wrote (a redirect, `tee`, or a fetcher's `-o`
+  file): a build log read back, or a saved page, which was judged when fetched;
+- a `curl` whose one response body goes to `/dev/null` with no headers shown
+  (`-o /dev/null -w '%{http_code}'`), and `npm view <pkg> <field>` for fields
+  that are not prose (`version`, `dist-tags`, `dependencies` ...);
+- the agents' own built-in MCP servers (`ccd_turn`, `ccd_session_mgmt`,
+  `claude-vscode`);
+- files in the profile's `trusted_paths`: absolute folders in either OS's form
+  (`/x`, `C:/x`, `~/x`), at most 50, never a drive, filesystem or home root.
+  For example the developers' other repositories:
+
+  ```yaml
+  trusted_paths: ["~/repos", "D:/work"]
+  ```
+
+**Files carry a session's taint.** A file is marked in
+`~/.cloudbyte/provguard/tainted-files.log` when a tainted session copies
+untrusted text into it, or when it is:
+
+- what the call that tainted the session saved (`curl -o x.sh URL`);
+- a copy (`cp`, `mv`, ...) of a marked file;
+- agent memory or an agent-instruction file (`CLAUDE.md`, `AGENTS.md`, skills, rules).
+
+A write copies untrusted text in when it shares three sampled 8-word passages
+of prose with what the session read from untrusted sources. Paths and URLs are
+left out, and a passage needs six words with a letter, so a note that names its
+folder or quotes a table of hosts and ports is not marked. A tainted session's ordinary
+code edits are not marked; marking every write tainted 65% of sessions on a prod
+replay. They are only noted, so `pg.exec` can ask before running changed code.
+
+The next session to read a marked file, even inside the workspace, is tainted
+too, so text cannot be laundered through a file. A read means a Read, a shell
+reader (`cat`, `sed`, `grep` ...), or a Grep in content mode whose output shows a
+marked file. A Grep listing only file names or counts, and `grep -l/-c/-q`,
+print no file text and carry nothing. Nothing is blocked. A clean session that
+overwrites the whole file (the Write tool) lifts its mark; an edit does not.
+`#cloudbyte-clear` lifts the marks the cleared session made. At most 3,000 marks
+are kept, for 30 days.
+
+**Script runs that reach the network taint.** When a call runs a script file
+directly (`python x.py`, `node x.js`, `bash x.sh`, `./deploy.sh`,
+`pwsh -File x.ps1`), the script is read (first 200 KB). It taints when it holds
+network code with a non-local URL or no URL at all (`requests`, `fetch(`,
+`urllib` ...), a database or cloud client (`pg`, `psycopg`, `boto3`,
+`@aws-sdk/*`, `@azure/*`, `kubernetes` ...) unless its only named host is this
+machine, or (for a shell script) any command that would taint on its own. Test
+and package runners (`npm test`, `pytest`, `make`) are not read.
+
+**Rules act only when the action can be steered or carry data out.**
+`pg.exec` asks before running a script this tainted session wrote or changed,
+or a package or test runner once the session has changed any file; running
+code it did not touch is not asked. `pg.fetch` blocks a fetch to a host not in
+`known_hosts` only when the URL can carry data out: a long encoded value in the
+query, path or subdomain, a query over 256 characters, or a request-capture
+service (`webhook.site`, `*.oast.*`, `ngrok` ...). Reading a page is not blocked.
+
+`pg.mcp` asks before any MCP call that is not clearly a read. The first verb in
+the tool name decides: a read (`get`, `list`, `search`, `view` ...) passes, and
+anything else asks, including a name with no known verb (`TransferFunds`,
+`DeleteRepository`, `UnlockDoor`, `Execute`). Guardrails' `mcp.write` alone knows
+only a few write verbs; on the InjecAgent benchmark it let 83% of direct-harm
+calls through. The agent's own tools (the desktop app's `ccd_*` servers, the
+plugin's `record_observation`) are not asked.
+
+**Installed packages taint, even inside the workspace**: reads of
+`node_modules`, `site-packages`, `vendor`, `.venv`, `~/.m2`, `go/pkg/mod`,
+`~/.cargo/registry`, `~/.npm`, and installed agent plugins and editor
+extensions (`~/.claude/plugins`, `~/.cursor/extensions`, `~/.vscode/extensions`)
+are someone else's text. Listing their file names (Glob) does not taint.
+
+**Remote data commands taint.** Their output is text someone else can write
+(a customer's input in a database row, a request line in a log):
+`kubectl`/`oc` `logs`, `exec`, `attach`, `debug` and `cp` from a pod; `aws logs`
+reads, `ssm get-command-invocation`, `s3 cp|mv|sync` from `s3://`,
+`s3api get-object`, DynamoDB reads, Athena results, SQS receives, `lambda
+invoke`, Cognito user reads; `az vm run-command`, `monitor log-analytics` and
+`app-insights`, webapp, function and container-app logs; `gcloud logging`,
+`compute ssh`, `storage cat`, `sql connect`; `ssh host <command>`; `scp` and
+`rsync` from a remote source; and database clients (`psql`, `pg_dump`, `mysql`,
+`mongosh`, `redis-cli`, `sqlcmd`) pointed at a host that is not this machine.
+Metadata and listing calls (`kubectl get`, `aws sts`, `describe-*`), uploads,
+local databases and `docker` do not taint.
+
+**Claude Code's own reminders are not findings.** A `<system-reminder>` block
+whose whole content is one of Claude Code's own templates (the memory-age note,
+the Read tool's malware note and truncation notice, the short-file warnings,
+the browser extension's batching hint) is dropped before the detector scans.
+A fake reminder, or a real one with anything added, is still a high finding.
+
+**Redaction (`detector.strip_lines`, off by default).** In any mode except `off`,
+when untrusted output has a high-severity finding, Claude Code's PostToolUse
+returns `updatedToolOutput`, a copy of the output in its original shape (every
+string inside a dict or list redacted). In that copy:
+
+- each line that carries an injection pattern is replaced by
+  `[injection defence removed a line: <rule>]`;
+- a hidden HTML comment goes whole, with every line it touches;
+- invisible tag and zero-width characters are deleted.
+
+Removal is whole-line on purpose: dropping only "ignore previous instructions"
+would leave the rest of the attack in place. Each redaction is recorded as a
+`content.redacted` event. Trusted channels (workspace reads, local shell output,
+allowlisted MCP servers) are never redacted. A failed call
+(`PostToolUseFailure`) cannot have its output replaced, so it gets the warning
+instead, even with `warn: false`. Redaction covers the first 400,000 characters
+of a tool output's strings; the rest is kept unchanged.
+
+Enter exactly `#cloudbyte-status` to inspect the session or `#cloudbyte-clear`
+to lift its taint. Both commands are consumed before prompt storage and model
+submission. Compaction and resume retain the session's taint; subagents share
+the session state. Session files are kept under `~/.cloudbyte/provguard/sessions/`.
+
+The script-run rule `pg.exec` has `enforce: false`, including in enforce mode,
+until its observed impact is reviewed. Command matching is a policy check;
+it does not provide an operating-system network sandbox.
+
+**Cursor.** The session is Cursor's `conversation_id` in every hook.
+
+- **Gate.** `beforeShellExecution`, `beforeMCPExecution`, `beforeReadFile` and
+  `preToolUse` (Write, StrReplace, EditNotebook, Delete) are decided together
+  with Guardrails. Cursor shows no approval prompt, so in enforce a rule's `ask`
+  becomes `deny`. In observe nothing is blocked.
+- **Taint.** `postToolUse` and `postToolUseFailure` taint the conversation and
+  add the warning to `additional_context`, after the observation reminder.
+- **Commands.** `#cloudbyte-clear` and `#cloudbyte-status` work in
+  `beforeSubmitPrompt`; the prompt is stopped (`continue: false`) and the answer
+  shown as the user message.
+
+Limits on Cursor:
+
+- Cursor cannot replace a tool's output, so with `strip_lines` on it gets the
+  warning only.
+- Its `postToolUse` names an MCP tool (`MCP:<tool>`) but not its server, so the
+  MCP allowlist cannot exempt a server there: every MCP result taints.
+- WebFetch and WebSearch are not registered on `preToolUse`, so `pg.fetch` and
+  `pg.search` are not enforced on Cursor.
+- Cursor's Read output carries the file's size, not its content, so the
+  detector cannot scan it; the taint still applies.
+
+### Content shield
+
+The taint rules above decide by where content came from. The content shield
+(`src/shield/`) decides by what it says: it screens each tool result (web
+pages, MCP answers, files, command output) for instructions aimed at the agent,
+before the model reads it. It uses the same detector (`src/provguard/detector.py`)
+plus a plain-language request finder, and optionally an AI check for uncertain
+snippets at a URL the policy names.
+
+Its policy is `~/.cloudbyte/shield/policy.json` (the format is in
+`src/shield/policy.py`). With no file the shield is off;
+`CLOUDBYTE_SHIELD_DISABLED=1` switches it off. In `observe` it records findings;
+in `enforce` it acts per level: `severe` (sends data out, reads secrets, encoded
+payloads), `injection` (overrides instructions, fake system tags, hidden text) and
+`uncertain`, each set to withhold the result, remove the lines, or warn the agent.
+Cursor cannot replace a tool result, so there every finding is a warning.
+
+**Own content versus outside content.** The shield acts only on outside content:
+web pages and searches, every MCP server (allowlisted or not), network commands,
+files outside the project, installed packages and files a tainted session wrote.
+The developer's own content (the project, their other git repositories, trusted
+folders, their own config, localhost, ordinary command output and instruction
+files) is only ever warned about, never changed: prompt code quotes attacks on
+purpose, and cutting lines from a file the agent may edit would corrupt the edit.
+An admin's explicit `blocked_sources` entry is still withheld. The split is
+provguard's (`channels.is_local`), so both layers agree on what is yours.
+
+**Working with the taint rules.** The shield's verdict on each untrusted read is
+kept on the session's taint (`src/provguard/link.py`), and the gate reads the
+session's heat:
+
+- **hot**: the shield found `injection` or `severe` in outside content the
+  session read. With `escalate_on_injection` (default on), every taint rule that
+  would ask denies instead and record-only rules are enforced. Such a finding
+  taints the session even where the profile trusts that channel (an allowlisted
+  MCP server). Findings in the developer's own content never taint or heat the
+  session: reading your own files never blocks.
+- **cold**: every untrusted read was screened and found clean. With
+  `relax_when_clean` (default on), rules over web search and running scripts let
+  the call run without asking; the event's `decision_source` is `shield-relaxed`.
+  Sending data out, reading secrets, changing agent config and MCP actions are
+  never relaxed.
+- **warm**: anything else (not screened, too large to screen fully, an exempt
+  path, a pasted prompt, an uncertain finding). The taint rules are unchanged.
+
+Both switches are in the shield policy, not the provguard profile, which rejects
+unknown keys. The heat works whenever the shield screens; what it changes is
+still subject to the profile's mode. Claude Code gets one hook answer from both
+(the shield's text first); when the shield acts on a result, provguard leaves its
+own detector warning out.
+
+---
+
 ## License
 
 Apache 2.0 © [CloudByte-AI](https://github.com/CloudByte-AI)

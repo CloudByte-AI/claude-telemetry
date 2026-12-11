@@ -22,7 +22,7 @@ from __future__ import annotations
 import re
 from functools import lru_cache
 
-from src.guardrails.matchers.base import BaseMatcher, names_production
+from src.guardrails.matchers.base import BaseMatcher, names_production, url_host
 from src.guardrails.matchers.exec import _inline_code_flag
 from src.guardrails.parser import Command
 from src.guardrails.toolcall import ToolCall
@@ -201,5 +201,8 @@ def code_posts(call: ToolCall) -> list[tuple[str, Command]]:
 
 def host_of(url: str) -> str | None:
     """The host of a URL, or None."""
-    match = _HOST_OF_URL.match(url or "")
-    return match.group(1).lower() if match else None
+    if not _HOST_OF_URL.match(url or ""):
+        return None
+    # The shared parser: the authority ends at `/ \ ? #` before userinfo is
+    # looked for, so `https://evil.example?x=@github.com/` is evil.example.
+    return url_host(url)
