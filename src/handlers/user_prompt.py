@@ -374,14 +374,14 @@ def handle_user_prompt():
         from src.integrations.claude.hook_payloads import record as record_hook_payload
         record_hook_payload("UserPromptSubmit", hook_data)
 
+        # The prompt is logged by length only: this runs before the security scan,
+        # so its text could hold the very secret or keyword the scan blocks.
         logger.info(f"hook_data keys: {list(hook_data.keys())}")
         for key, value in hook_data.items():
             if key != "prompt":
                 logger.info(f"  {key}: {value}")
             else:
-                logger.info(
-                    f"  {key}: (length={len(value)}, preview={value[:100]})"
-                )
+                logger.info(f"  {key}: (length={len(value)})")
 
         # ── Basic fields available directly in hook stdin ────────────────────
         session_id = (
@@ -655,7 +655,7 @@ def handle_user_prompt():
         if _has_special_chars(prompt_text) and not turn_prompt_id:
             logger.info(
                 f"Prompt contains non-ASCII/emoji characters - deferring DB insert to stop hook "
-                f"(length={len(prompt_text)}, preview={prompt_text[:50]!r})"
+                f"(length={len(prompt_text)})"
             )
             if session_id and cwd:
                 ensure_session_initialized(session_id, cwd)

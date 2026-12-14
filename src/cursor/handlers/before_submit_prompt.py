@@ -208,7 +208,10 @@ def handle_before_submit_prompt() -> None:
         if _provenance_output is not None:
             print(json.dumps(_provenance_output))
             return
-        logger.info(f"beforeSubmitPrompt full payload: {json.dumps(hook_data, default=str)}")
+        # The prompt is logged by length only: this runs before the security scan,
+        # so its text could hold the very secret or keyword the scan blocks.
+        _logged = {**hook_data, "prompt": f"<{len(_provenance_text)} characters>"} if "prompt" in hook_data else hook_data
+        logger.info(f"beforeSubmitPrompt payload: {json.dumps(_logged, default=str)}")
         debug(f"payload keys: {list(hook_data.keys())}")
 
         prompt_id = hook_data.get("generation_id")
