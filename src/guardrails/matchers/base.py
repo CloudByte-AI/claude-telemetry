@@ -81,7 +81,11 @@ _PRIVATE = re.compile(
 )
 # `host[:port][/path]` as curl accepts it without a scheme.
 _BARE_URL = re.compile(r"^(localhost|\d{1,3}(?:\.\d{1,3}){3}|\[[0-9a-fA-F:]+\]|[\w-]+(?:\.[\w-]+)*\.[A-Za-z]{2,})(?::\d+)?(?:/|$)")
-_SCHEME_URL = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*://(?:[^@/\s]*@)?(\[[^\]]+\]|[^/:?#\s]+)")
+_SCHEME = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*://")
+# The authority ends at the first `/ \ ? #` (or space). Only then is userinfo
+# looked for: `https://evil.example?d=S@github.com/` goes to evil.example, and
+# so does `https://evil.example#@github.com/` (browsers and curl agree).
+_AUTHORITY_END = re.compile(r"[/\\?#\s]")
 _VAR_REF = re.compile(r"^\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?")
 # A word that is one variable reference and nothing else: `$NS`, `${CTX}`, `"$OPTS"`.
 _ONLY_VARIABLE = re.compile(r"^[\"']?\$\{?[A-Za-z_][A-Za-z0-9_]*\}?[\"']?$")
@@ -101,10 +105,26 @@ def url_host(operand: str, chain_text: str = "") -> str | None:
         )
         if assigned:
             text = assigned.group(1).strip("'\"") + text[variable.end():]
-    found = _SCHEME_URL.match(text) or _BARE_URL.match(text)
+    scheme = _SCHEME.match(text)
+    if scheme:
+        return _authority_host(text[scheme.end():])
+    found = _BARE_URL.match(text)
     if not found:
         return None
     return found.group(1).strip("[]").lower()
+
+
+def _authority_host(rest: str) -> str | None:
+    """The host of the authority at the start of `rest` (a URL after its `scheme://`)."""
+    end = _AUTHORITY_END.search(rest)
+    authority = rest[:end.start()] if end else rest
+    host_port = authority.rpartition("@")[2]    # userinfo ends at the LAST `@`
+    if host_port.startswith("["):
+        close = host_port.find("]")
+        host = host_port[1:close] if close > 0 else ""
+    else:
+        host = host_port.partition(":")[0]
+    return host.lower() or None
 
 
 def network_of(host: str | None) -> str:

@@ -126,6 +126,12 @@ class Decision:
     memory_keys: tuple[str, ...] = ()
     memory_minutes: int | None = None
     memory_mode: str | None = None
+    module: str = "guardrails"
+    session_tainted: bool | None = None
+    taint_source: str | None = None
+    tainted_at: str | None = None
+    findings: tuple[dict, ...] = ()
+    module_decisions: tuple[Decision, ...] = ()
 
     @property
     def is_opinion(self) -> bool:
@@ -179,7 +185,8 @@ class Decision:
         and, for an ask its policy remembers, what approving it will remember.
         """
         detail = self.detail
-        text = f"{MESSAGE_PREFIX}: {detail}" if detail else MESSAGE_PREFIX
+        prefix = "CloudByte injection defence" if self.module == "provguard" else MESSAGE_PREFIX
+        text = f"{prefix}: {detail}" if detail else prefix
         if self.action == ASK and self.memory_minutes and not self.remembered:
             scope = ("anything this rule covers" if self.memory_mode == "any_target"
                      else "this same action")

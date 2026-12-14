@@ -255,6 +255,26 @@ class DownloadAndExecuteMatcher(BaseMatcher):
 
 
 @register_matcher
+class DownloadMatcher(BaseMatcher):
+    OPERATION = "net.download"
+    DOMAIN = "net"
+    DESCRIPTION = "Downloads content from a remote host"
+    APPLIES_TO = (KIND_SHELL,)
+    DEFAULT_ACTION = "allow"
+    DEFAULT_ALERT = "info"
+    FACTS = ("remote_host", "fetcher")
+
+    def match(self, call: ToolCall) -> MatchResult | None:
+        for c in call.commands:
+            fetch = c.command_name in _FETCHERS and not UploadMatcher._sends_body(c)
+            git_read = c.command_name == "git" and c.subcommand_path[:1] in (("clone",), ("pull",), ("fetch",))
+            if fetch or git_read:
+                host = next((h for h in (url_host(o, call.command) for o in c.subcommand_path) if h), None)
+                return self.hit(target=host, command=c, remote_host=host, fetcher=c.command_name)
+        return None
+
+
+@register_matcher
 class UploadMatcher(BaseMatcher):
     OPERATION = "net.upload"
     DOMAIN = "net"

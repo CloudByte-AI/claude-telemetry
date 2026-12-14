@@ -9,12 +9,48 @@ visible and has almost no legitimate use in an agent session.
 
 from __future__ import annotations
 
+import re
+
 from src.guardrails.matchers.base import (SSH_VALUE_OPTIONS, BaseMatcher, MatchResult, option_of, summary_value,
                                           targets_production)
 from src.guardrails.registry import register_matcher
 from src.guardrails.toolcall import KIND_SHELL, ToolCall
 
 _PRIVILEGE_COMMANDS = frozenset({"sudo", "doas", "su", "runas", "pkexec", "gsudo"})
+
+
+@register_matcher
+class ScriptExecutionMatcher(BaseMatcher):
+    OPERATION = "exec.script"
+    DOMAIN = "exec"
+    DESCRIPTION = "Runs a script file, package command, build or test runner"
+    APPLIES_TO = (KIND_SHELL,)
+    DEFAULT_ACTION = "allow"
+    DEFAULT_ALERT = "info"
+    FACTS = ("runner", "script")
+
+    def match(self, call: ToolCall) -> MatchResult | None:
+        interpreters = {"python", "python2", "python3", "pythonw", "py", "node", "deno", "bun", "ruby", "perl", "php", "java", "javaw", "bash", "sh", "zsh", "dash", "pwsh", "powershell", "cmd", "cscript", "wscript", "tsx", "ts-node"}
+        runners = {"npx", "uvx", "pipx", "make", "cmake", "pytest", "tox", "nox", "gradle", "gradlew", "mvn"}
+        subcommands = {"npm": {"run", "run-script", "test", "start", "exec"}, "yarn": {"run", "test", "start", "exec"}, "pnpm": {"run", "test", "start", "exec", "dlx"}, "uv": {"run", "tool"}, "poetry": {"run"}, "cargo": {"run", "test", "build", "bench"}, "go": {"run", "test", "generate"}, "dotnet": {"run", "test", "build"}}
+        for c in call.commands:
+            name = c.command_name.lower().removesuffix(".exe")
+            args = c.subcommand_path
+            if c.argv and all(a in {"--version", "-V", "-v", "--help", "-h"} for a in c.argv):
+                continue
+            typed = c.raw.split(None, 1)[0].strip("\"'") if c.raw else ""
+            direct = bool(re.search(r"(?:[/\\]|^\.)[^\s]*\.(?:sh|py|js|mjs|cjs|ts|ps1|bat|cmd|vbs|rb|pl|exe)$", typed, re.I))
+            script = args[0] if args else None
+            if name in interpreters:
+                # Inline code is exec.interpreter's separate public operation.
+                if _inline_code_flag(c):
+                    continue
+                if args or any(f.lower() in {"-file", "-m", "-jar"} for f in c.flags):
+                    return self.hit(target=script, command=c, runner=name, script=script)
+            elif direct or name in runners or (name in subcommands and args and args[0] in subcommands[name]):
+                return self.hit(target=typed if direct else script, command=c, runner=name,
+                                script=typed if direct else script)
+        return None
 
 # Interpreters that take code on the command line - the parser can see that it
 # happened, but not what the code does. The flags that introduce code, and the

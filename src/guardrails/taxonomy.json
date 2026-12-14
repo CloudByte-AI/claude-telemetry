@@ -1,9 +1,9 @@
 {
   "taxonomy_version": 1,
   "generated_from": "src/guardrails/registry.py - DO NOT HAND-EDIT",
-  "operation_count": 83,
-  "implemented_count": 49,
-  "reserved_count": 34,
+  "operation_count": 84,
+  "implemented_count": 51,
+  "reserved_count": 33,
   "operations": [
     {
       "operation": "db.bulk_delete",
@@ -328,6 +328,21 @@
       "facts": [
         "action",
         "scheduler"
+      ]
+    },
+    {
+      "operation": "exec.script",
+      "domain": "exec",
+      "description": "Runs a script file, package command, build or test runner",
+      "applies_to": [
+        "shell"
+      ],
+      "default_action": "allow",
+      "default_alert": "info",
+      "implemented": true,
+      "facts": [
+        "runner",
+        "script"
       ]
     },
     {
@@ -795,8 +810,11 @@
       ],
       "default_action": "allow",
       "default_alert": "info",
-      "implemented": false,
-      "facts": []
+      "implemented": true,
+      "facts": [
+        "fetcher",
+        "remote_host"
+      ]
     },
     {
       "operation": "net.download.exec",

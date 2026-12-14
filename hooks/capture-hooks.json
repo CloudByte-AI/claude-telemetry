@@ -1,9 +1,9 @@
 {
-  "description": "CloudByte edit capture for failed shell calls. Kept apart from hooks.json: a Claude Code release that does not know PostToolUseFailure may reject the file that names it, so only this hook is lost there.",
+  "description": "CloudByte failed-tool capture and injection defence. Kept apart from hooks.json: older Claude Code releases that do not know PostToolUseFailure may reject this file without losing the main hooks.",
   "hooks": {
     "PostToolUseFailure": [
       {
-        "matcher": "Bash|PowerShell",
+        "matcher": "Bash|PowerShell|Write|Edit|NotebookEdit|Read|Glob|Grep|Agent|Task|WebFetch|WebSearch|ReadMcpResourceTool|ListMcpResourcesTool|mcp__.*",
         "hooks": [
           {
             "type": "command",

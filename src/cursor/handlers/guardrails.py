@@ -241,10 +241,10 @@ def render(decision: Decision) -> tuple[dict, Decision]:
 
 def evaluate_payload(payload: dict, hook: HookSpec) -> tuple[dict, Decision]:
     """Payload to rendered output. Raises if the engine does."""
-    from src.guardrails.engine import evaluate
+    from src.policy_entry import decide_all
 
     call = normalise(payload, hook)
-    return render(evaluate(call))
+    return render(decide_all(call))
 
 
 def decide_payload(payload: dict, hook: HookSpec) -> tuple[dict, Decision]:

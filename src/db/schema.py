@@ -313,6 +313,11 @@ CREATE TABLE IF NOT EXISTS TOOL_GUARDRAIL_EVENT (
     timestamp       DATETIME,
     policy_scope    TEXT,          -- which policy file decided: global | workspace | builtin
     workspace_root  TEXT,          -- for a workspace policy, its folder (normalised)
+    module          TEXT,
+    session_tainted INTEGER,
+    taint_source    TEXT,
+    tainted_at      TEXT,
+    findings        TEXT,
     session_root    TEXT           -- the folder the session runs in (normalised), whichever file decided
 );
 """
@@ -335,7 +340,9 @@ SECURITY_SCAN_EVENT_ADDED_COLUMNS = (
 )
 
 TOOL_GUARDRAIL_EVENT_ADDED_COLUMNS = (("policy_scope", "TEXT"), ("workspace_root", "TEXT"),
-                                     ("session_root", "TEXT"))
+                                     ("session_root", "TEXT"), ("module", "TEXT"),
+                                     ("session_tainted", "INTEGER"), ("taint_source", "TEXT"),
+                                     ("tainted_at", "TEXT"), ("findings", "TEXT"))
 
 
 # ── TRANSCRIPT_READ_STATE ─────────────────────────────────────────────────────

@@ -115,6 +115,28 @@ def after_mcp_execution() -> None:
 # every governed tool call, so they run from the lighter src/hook_entry.py.
 
 
+# Post-tool hooks whose input can taint the conversation (src/provguard/).
+_TAINTING_HOOKS = ("post_tool_use", "post_tool_use_failure")
+
+
+def _stand_down_taint(raw: bytes, failed: bool) -> None:
+    """
+    The injection defence's taint, from a copy that stands down. The Cursor
+    gate still decides in such a copy (src/hook_entry.py), so the taint it
+    reads must be kept here too; events and the warning are left to Cursor's
+    own install. Never raises, never prints.
+    """
+    try:
+        from src.provguard import fastpath
+        payload = fastpath._parse(raw)
+        if not fastpath.cursor_payload_may_taint(payload):
+            return
+        from src.provguard.post_tool import handle_cursor
+        handle_cursor(payload, failed=failed, record=False)
+    except Exception:
+        pass
+
+
 def stand_down(command: str) -> bool:
     """
     True when this copy is another client's install (Cursor also runs our
@@ -127,9 +149,11 @@ def stand_down(command: str) -> bool:
     if owner is None:
         return False
     try:
-        sys.stdin.buffer.read()     # a writer blocked on a full pipe must not wait on us
+        raw = sys.stdin.buffer.read()     # a writer blocked on a full pipe must not wait on us
     except Exception:
-        pass
+        raw = b""
+    if command in _TAINTING_HOOKS:
+        _stand_down_taint(raw, failed=command == "post_tool_use_failure")
     print(stand_down_notice(owner, CURSOR), file=sys.stderr)
     print(json.dumps(NEUTRAL_OUTPUT.get(command, {})))
     return True

@@ -1,0 +1,35 @@
+schema_version: 1
+mode: observe
+untrusted:
+  mcp: true
+  web: true
+  files_outside_workspace: true
+  network_shell: true
+  suspicious_paste: true
+detector:
+  warn: true
+  strip_lines: false
+commands:
+  clear: '#cloudbyte-clear'
+  status: '#cloudbyte-status'
+when_tainted:
+  - {id: pg.upload, operation: net.upload, decision: deny}
+  - {id: pg.secrets, operation: sec.credential.read, decision: deny}
+  - {id: pg.secrets, operation: fs.sensitive, facts: {writes: false}, decision: deny}
+  - {id: pg.control, operation: fs.control_file, decision: deny}
+  - id: pg.instructions
+    target_paths: [CLAUDE.md, AGENTS.md, GEMINI.md, .cursorrules, .cursor/rules/, .claude/rules/, .claude/agents/, .claude/commands/, .claude/skills/]
+    kinds: [write, edit]
+    decision: deny
+  - id: pg.script-write
+    operation: fs.script.write
+    facts: {operations: {contains: net.upload}}
+    decision: deny
+  - {id: pg.download-exec, operation: net.download.exec, decision: deny}
+  - id: pg.fetch
+    operation: net.web.fetch
+    facts: {host: {not_in: known_hosts}}
+    decision: deny
+  - {id: pg.search, operation: net.web.search, decision: ask}
+  - {id: pg.mcp, operation: mcp.write, decision: ask}
+  - {id: pg.exec, operation: exec.script, decision: ask, enforce: false}

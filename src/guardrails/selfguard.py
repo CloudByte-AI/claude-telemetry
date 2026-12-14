@@ -54,12 +54,13 @@ _INTERPRETERS = frozenset({
 # `.cloudbyte/guardrails` or `.cloudbyte\security` (and so on), however the
 # home part is spelled.
 _GUARDRAILS_MENTION = re.compile(
-    r"\.cloudbyte[\\/]+(?:guardrails|security)(?:[\\/]|$|[\s\"'])", re.IGNORECASE)
+    r"\.cloudbyte[\\/]+(?:guardrails|security|provguard)(?:[\\/]|$|[\s\"'])", re.IGNORECASE)
 
 
 def _protected_roots() -> list[str]:
     from src.guardrails.workspaces import normalise_root
-    roots = (normalise_root(str(get_guardrails_dir())), normalise_root(str(get_security_dir())))
+    roots = (normalise_root(str(get_guardrails_dir())), normalise_root(str(get_security_dir())),
+             normalise_root(str(get_guardrails_dir().parent / "provguard")))
     return [root for root in roots if root]
 
 
@@ -117,6 +118,179 @@ def check(call: ToolCall) -> Decision | None:
                     return _deny(resolved)
             if _GUARDRAILS_MENTION.search(command.raw or ""):
                 return _deny(None)
+        return None
+    except Exception:
+        return None
+
+
+# --- Injection defence (provguard) state ------------------------------------
+#
+# Used by policy_entry when Guardrails is NOT active and provguard is in
+# enforce: only ~/.cloudbyte/provguard is protected, under provguard's own rule
+# and wording. Besides the direct spellings check() catches, it also stops the
+# indirect ways an agent could delete its own taint record: a glob under
+# ~/.cloudbyte (`rm -rf ~/.cloudbyte/prov*`), a home variable ($HOME, ${HOME},
+# %USERPROFILE%, $env:USERPROFILE), deleting or moving ~/.cloudbyte or
+# anything under it, and `find ~/.cloudbyte ... -delete | -exec rm`.
+#
+# Known limit: a script file that deletes the state (`python wipe.py`) names
+# no path here; only provguard's pg.exec rule sees it.
+
+PROVGUARD_RULE_ID = "pg.self.state"
+
+PROVGUARD_REASON = (
+    "its session state can only be changed by you, not by the agent. "
+    "To lift a taint, type {clear} yourself; to change the injection defence settings, "
+    "edit ~/.cloudbyte/provguard/profile.yaml yourself."
+)
+
+# Commands that delete or move what they name. PowerShell's Remove-Item and
+# Move-Item (and their aliases) already normalise to rm / mv in the parser.
+_REMOVING_COMMANDS = frozenset({
+    "rm", "rmdir", "unlink", "del", "erase", "rd", "mv", "move", "ren", "rename",
+    "remove-item", "move-item", "rename-item", "ri", "mi", "rni", "shred", "rimraf",
+})
+_FIND_EXEC = frozenset({"-exec", "-execdir", "-ok", "-okdir"})
+_GLOB = re.compile(r"[*?\[\]]")
+# `~`, `$HOME`, `${HOME}`, `%USERPROFILE%`, `$env:USERPROFILE` at the start of a path.
+_HOME_PREFIX = re.compile(
+    r"^(?:~|\$\{?home\}?|%userprofile%|\$env:userprofile|%homedrive%%homepath%)(?=$|[\\/.])",
+    re.IGNORECASE)
+_PROVGUARD_MENTION = re.compile(r"\.cloudbyte[\\/]+provguard(?:[\\/]|$|[\s\"'])", re.IGNORECASE)
+# `.cloudbyte` as a whole path component, or a glob that could stand for it or for something in it.
+_CLOUDBYTE_MENTION = re.compile(r"\.cloudbyte(?:[\\/]|$|[\s\"'])", re.IGNORECASE)
+_CLOUDBYTE_GLOB = re.compile(r"\.cloud[^\s\"'\\/]*[*?\[]|\.cloudbyte[\\/]+[^\s\"']*[*?\[]", re.IGNORECASE)
+
+
+def _expand_home(text: str) -> str:
+    """`$HOME/.cloudbyte` and friends with the home folder spelled out. Never raises."""
+    text = str(text).strip().strip('"').strip("'")
+    match = _HOME_PREFIX.match(text)
+    if not match:
+        return text
+    rest = text[match.end():]
+    if rest and rest[0] not in "\\/":
+        rest = "/" + rest       # cmd's parse can drop the backslash: `%USERPROFILE%.cloudbyte`
+    from src.common.paths import get_home_dir
+    return str(get_home_dir()).replace("\\", "/").rstrip("/") + rest.replace("\\", "/")
+
+
+def _glob_hits(pattern: str, paths: tuple[str, ...]) -> bool:
+    """Whether a glob could name one of `paths`, one path segment per wildcard (as shells expand)."""
+    import fnmatch
+    wanted = pattern.lower().rstrip("/").split("/")
+    for path in paths:
+        parts = path.rstrip("/").split("/")
+        if len(parts) == len(wanted) and all(fnmatch.fnmatchcase(p, w) for p, w in zip(parts, wanted)):
+            return True
+    return False
+
+
+def _find_removes(argv: tuple[str, ...]) -> bool:
+    """`find ... -delete`, or `-exec` / `-ok` running a command that changes files."""
+    lowered = [a.lower() for a in argv]
+    if "-delete" in lowered:
+        return True
+    for index, token in enumerate(lowered[:-1]):
+        if token in _FIND_EXEC:
+            name = lowered[index + 1].replace("\\", "/").rsplit("/", 1)[-1]
+            name = name[:-4] if name.endswith(".exe") else name
+            if name in _REMOVING_COMMANDS or name in _CHANGING_COMMANDS or name in _INTERPRETERS:
+                return True
+    return False
+
+
+def _provguard_deny(target: str | None, clear_command: str) -> Decision:
+    return Decision(
+        action=DENY,
+        reason=PROVGUARD_REASON.format(clear=clear_command),
+        alert_level=WARN,
+        rule_id=PROVGUARD_RULE_ID,
+        source=SOURCE_POLICY,
+        policy_scope=SCOPE_BUILTIN,
+        target=target,
+        module="provguard",
+    )
+
+
+def check_provguard(call: ToolCall, clear_command: str = "#cloudbyte-clear") -> Decision | None:
+    """A provguard deny when this call would change ~/.cloudbyte/provguard, else None. Never raises."""
+    try:
+        from src.guardrails.workspaces import normalise_root
+        cloudbyte = normalise_root(str(get_guardrails_dir().parent))
+        provguard = normalise_root(str(get_guardrails_dir().parent / "provguard"))
+        if not cloudbyte or not provguard:
+            return None
+        # The state folder and every folder above it inside ~/.cloudbyte: a glob
+        # that matches any of these can take the state with it.
+        targets = (provguard, cloudbyte)
+
+        def resolve(operand: str | None) -> str | None:
+            if not operand:
+                return None
+            return normalise_root(resolve_path(_expand_home(operand), call.cwd) or "")
+
+        def reaches(operand: str | None, removing: bool) -> str | None:
+            """The resolved operand when it could change the state, else None."""
+            resolved = resolve(operand)
+            if not resolved:
+                return None
+            if _inside(resolved, provguard):
+                return resolved
+            under = _inside(resolved, cloudbyte)
+            if _GLOB.search(operand or "") and (under or _glob_hits(resolved, targets)):
+                return resolved
+            if removing and under:
+                return resolved
+            return None
+
+        if call.kind in WRITE_KINDS:
+            for path in call.file_paths:
+                if _inside(path, provguard) or _inside(resolve(path), provguard):
+                    return _provguard_deny(path, clear_command)
+            return None
+
+        if call.kind != KIND_SHELL:
+            return None
+
+        for command in call.commands:
+            raw = command.raw or ""
+            for target in command.redirects:
+                hit = reaches(target, removing=False)
+                if hit or _PROVGUARD_MENTION.search(target or ""):
+                    return _provguard_deny(hit or target, clear_command)
+
+            name = (command.command_name or "").lower()
+            if name.endswith(".exe"):
+                name = name[:-4]
+            if name == "find":
+                if not _find_removes(tuple(command.argv)):
+                    continue
+                # find's start folders are the operands before its first expression.
+                starts = []
+                for token in command.argv:
+                    if token.startswith(("-", "(", "!")):
+                        break
+                    starts.append(token)
+                for start in starts:
+                    hit = reaches(start, removing=True)
+                    if hit:
+                        return _provguard_deny(hit, clear_command)
+                if _CLOUDBYTE_MENTION.search(raw) or _CLOUDBYTE_GLOB.search(raw):
+                    return _provguard_deny(None, clear_command)
+                continue
+
+            removing = name in _REMOVING_COMMANDS
+            if not removing and name not in _CHANGING_COMMANDS and name not in _INTERPRETERS:
+                continue
+            for operand in command.subcommand_path:
+                hit = reaches(operand, removing)
+                if hit:
+                    return _provguard_deny(hit, clear_command)
+            if _PROVGUARD_MENTION.search(raw) or _CLOUDBYTE_GLOB.search(raw):
+                return _provguard_deny(None, clear_command)
+            if removing and _CLOUDBYTE_MENTION.search(raw):
+                return _provguard_deny(None, clear_command)
         return None
     except Exception:
         return None

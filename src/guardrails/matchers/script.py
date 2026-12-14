@@ -94,6 +94,7 @@ class ScriptWriteMatcher(BaseMatcher):
         # A forced delete of single files and a clean-up of build output are
         # not reported, as the shipped presets do not ask about them either.
         found = [m for m in run_matchers(inner) if m.operation not in _NOT_REPORTED
+                 and m.operation not in {"exec.script", "net.download"}
                  and not (m.operation == "fs.delete.recursive"
                           and (m.facts.get("disposable") or not m.facts.get("recursive")))]
         if not found:

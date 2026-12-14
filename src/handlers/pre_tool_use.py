@@ -160,10 +160,10 @@ def render(decision: Decision) -> dict:
 
 def evaluate_payload(payload: dict, project_dir: str | None = None) -> tuple[dict, Decision]:
     """Full path from payload to rendered output. Raises if the engine does."""
-    from src.guardrails.engine import evaluate
+    from src.policy_entry import decide_all
 
     call = normalise(payload, project_dir)
-    decision = evaluate(call)
+    decision = decide_all(call)
     return render(decision), decision
 
 
