@@ -70,6 +70,15 @@ class AssistantMsg:
             "cache_creation_1h_tokens": _count(creation.get("ephemeral_1h_input_tokens")),
         }
 
+    def reasoning_tokens(self) -> Optional[int]:
+        """The part of output_tokens the model spent thinking (usage.output_tokens_details.
+        thinking_tokens), or None when the usage does not report it. Already counted in
+        output_tokens: a breakdown, never added to a total."""
+        u = self.usage if isinstance(self.usage, dict) else {}
+        details = u.get("output_tokens_details")
+        value = details.get("thinking_tokens") if isinstance(details, dict) else None
+        return int(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+
     @property
     def counts_usage(self) -> bool:
         """A real model request (synthetic messages cost nothing and have no request)."""

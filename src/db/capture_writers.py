@@ -269,7 +269,7 @@ def upsert_model_request(cur: sqlite3.Cursor, row: Dict[str, Any]) -> None:
     _upsert(cur, "MODEL_REQUEST", ("message_id",), row,
             fill=("request_id", "prompt_id", "query_source", "requested_model", "effort"), latest=("stop_reason",),
             overwrite=("input_tokens", "output_tokens", "cache_read_tokens", "cache_creation_tokens",
-                       "cache_creation_5m_tokens", "cache_creation_1h_tokens", "tool_use_count"))
+                       "cache_creation_5m_tokens", "cache_creation_1h_tokens", "reasoning_tokens", "tool_use_count"))
 
 
 def upsert_thinking(cur: sqlite3.Cursor, row: Dict[str, Any]) -> None:
@@ -361,7 +361,7 @@ def upsert_agent(cur: sqlite3.Cursor, row: Dict[str, Any]) -> None:
 def upsert_agent_run(cur: sqlite3.Cursor, row: Dict[str, Any]) -> None:
     _upsert(cur, "AGENT_RUN", ("agent_id", "jsonl_prompt_id"), row, fill=("prompt_id", "started_at"),
             latest=("run_index", "status", "ended_at", "tool_count", "request_count", "input_tokens",
-                    "output_tokens", "cache_read_tokens", "cache_creation_tokens", "final_text"))
+                    "output_tokens", "cache_read_tokens", "cache_creation_tokens", "reasoning_tokens", "final_text"))
 
 
 # -- inputs, events, hook runs --------------------------------------------------------------

@@ -437,7 +437,8 @@ V5_TABLES_DDL = (
         cache_creation_tokens    INTEGER,
         cache_creation_5m_tokens INTEGER,
         cache_creation_1h_tokens INTEGER,
-        reasoning_tokens         INTEGER,  -- reasoning output a client reports apart from output_tokens
+        reasoning_tokens         INTEGER,  -- the part of output_tokens spent reasoning, when the client
+                                           -- reports it; a breakdown, never added to a total
         tool_use_count           INTEGER,
         timestamp                DATETIME
     )
@@ -487,7 +488,7 @@ V5_TABLES_DDL = (
         output_tokens         INTEGER,
         cache_read_tokens     INTEGER,
         cache_creation_tokens INTEGER,
-        reasoning_tokens      INTEGER,
+        reasoning_tokens      INTEGER,  -- part of output_tokens (as MODEL_REQUEST); never added to a total
         final_text            TEXT,
         end_source            TEXT,    -- hook: the client's agent-stop hook ended the run (its status
                                        -- and final text win over a later read); NULL: the transcript

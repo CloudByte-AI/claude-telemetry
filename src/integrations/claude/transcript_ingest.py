@@ -287,7 +287,8 @@ class _Ingest:
                     "prompt_id": row, "jsonl_prompt_id": msg.jsonl_prompt_id, "agent_id": msg.agent_id,
                     "query_source": msg.query_source, "model": msg.model, "requested_model": msg.requested_model,
                     "effort": msg.effort, "stop_reason": msg.stop_reason,
-                    "tool_use_count": len(msg.tool_use_ids), "timestamp": _ist(msg.timestamp), **msg.tokens()})
+                    "tool_use_count": len(msg.tool_use_ids), "timestamp": _ist(msg.timestamp),
+                    "reasoning_tokens": msg.reasoning_tokens(), **msg.tokens()})
                 self.result.requests += 1
             if msg.role:
                 w.upsert_assistant_message(self.cur, {
@@ -397,6 +398,7 @@ class _Ingest:
                     continue
                 msgs = [self.model.messages[m] for m in run.message_ids if m in self.model.messages]
                 used = [m.tokens() for m in msgs if m.counts_usage]
+                reasoning = [r for r in (m.reasoning_tokens() for m in msgs if m.counts_usage) if r is not None]
                 w.upsert_agent_run(self.cur, {
                     "agent_id": agent.agent_id, "jsonl_prompt_id": run.jsonl_prompt_id,
                     "session_id": self.session_id, "prompt_id": self.work_row(agent.agent_id, run.jsonl_prompt_id),
@@ -407,6 +409,7 @@ class _Ingest:
                     "output_tokens": sum(u["output_tokens"] for u in used),
                     "cache_read_tokens": sum(u["cache_read_tokens"] for u in used),
                     "cache_creation_tokens": sum(u["cache_creation_tokens"] for u in used),
+                    "reasoning_tokens": sum(reasoning) if reasoning else None,
                     "final_text": run.final_text or None})
             self.result.agents += 1
 
