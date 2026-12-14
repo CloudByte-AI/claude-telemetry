@@ -42,7 +42,12 @@ def read_rules(files: Sequence, make_call: Callable[[object, int], object], ask_
 
 
 def _notice(decision, call) -> Callable[[], None]:
+    """The notification for one file. An `ask` blocked the prompt, so its notice reads as a
+    block; the audit row keeps the ask, recorded as not prompted."""
+    from src.guardrails.decision import ASK, DENY
+    shown = dataclasses.replace(decision, action=DENY) if decision.action == ASK else decision
+
     def show() -> None:
         from src.guardrails.notify import notify_decision
-        notify_decision(decision, call)
+        notify_decision(shown, call)
     return show

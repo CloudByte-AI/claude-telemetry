@@ -539,7 +539,12 @@ class _Builder:
                 if quoted is not None:
                     self.model.blocked.append(BlockedPrompt(text=quoted, running_pid=running_pid,
                                                             timestamp=ts if isinstance(ts, str) else ""))
-                self.add_event(uid, "prompt_blocked", None, None, {}, ts)
+                # Named by the hook that blocked it (hookSource, e.g. `plugin:<name>`; absent in
+                # older clients). Its reason text is not kept: another hook's reason can repeat
+                # the blocked prompt.
+                source, kept = inner.get("hookSource"), ending.get("promptKept")
+                self.add_event(uid, "prompt_blocked", source if isinstance(source, str) and source else None, None,
+                               {"prompt_kept": kept} if isinstance(kept, bool) else {}, ts)
         elif sub == "stop_hook_summary":
             # One entry per Stop hook; failedHookErrorIndexes names the ones that failed. The
             # same run can also have its own hook attachment (same toolUseID): that one is

@@ -158,11 +158,14 @@ def _scan_custom_patterns(
 ) -> list[Finding]:
     """Scan user-defined custom patterns and keyword blocklist."""
     from src.security.detectors.base import char_to_line
+    from src.security.masker import KEYWORD_TAG, KEYWORD_TYPE, PLACEHOLDER, keyword_pattern, without_placeholders
 
     findings: list[Finding] = []
     subject = text[:MAX_CUSTOM_PATTERN_INPUT]
     if len(text) > MAX_CUSTOM_PATTERN_INPUT:
         issues.append("custom_input_truncated")
+    # The masker's own tags are never findings: a sanitized prompt sent again scans clean.
+    tags = [(tag.start(), tag.end()) for tag in PLACEHOLDER.finditer(subject)]
     deadline = time.monotonic() + _PATTERN_TIMEOUT_SECS
     over_budget = 0
 
@@ -199,6 +202,8 @@ def _scan_custom_patterns(
 
             if not secret_val or secret_val.startswith("[REDACTED:"):
                 continue
+            if any(start < char_end and char_start < end for start, end in tags):
+                continue
             if secret_val in allowlist:
                 continue
             findings.append(Finding(
@@ -220,20 +225,22 @@ def _scan_custom_patterns(
             f"{over_budget} pattern(s) skipped for this scan"
         )
 
+    # A keyword is found in any case, outside the masker's tags.
+    visible = without_placeholders(text) if cfg.keyword_blocklist else text
     for keyword in cfg.keyword_blocklist:
         if not keyword:
             continue
         if keyword in allowlist:
             continue
-        if keyword.lower() in text.lower():
+        if keyword_pattern(keyword).search(visible):
             label = f"KEYWORD_{_normalize_label(keyword)}"
             findings.append(Finding(
                 category="Custom",
-                type="Keyword",
+                type=KEYWORD_TYPE,
                 label=label,
                 severity="MEDIUM",
                 secret_value=keyword,
-                masked_value=f"[REDACTED:{label}]",
+                masked_value=KEYWORD_TAG,
                 line_number=None,
                 char_start=None,
                 char_end=None,
