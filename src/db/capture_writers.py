@@ -11,7 +11,7 @@ Every write is keyed by Claude Code's own ids and is safe to repeat:
     the sync change log records (src/db/sync_change_log.py), and a no-op would re-send it;
   - nothing here commits: the caller commits once per ingest.
 
-Content is stored exactly as the 0.1.53 Stop path stored it (TOOL.input_json and
+Content is stored exactly as the 0.1.51 Stop path stored it (TOOL.input_json and
 output_json are JSON text of a JSON string), so readers of those columns see no change.
 """
 
@@ -144,7 +144,7 @@ def set_prompt_outcome(cur: sqlite3.Cursor, prompt_id: str, outcome: str, source
     """Record how the turn ended. A stronger outcome replaces a weaker one (an interrupt
     beats a completion). The same outcome again only fills an empty reason, and a hook (the
     primary source) takes over a transcript-sourced one. legacy_status keeps
-    USER_PROMPT.status as 0.1.53 wrote it ('tool_use' / 'request' for an interrupt).
+    USER_PROMPT.status as 0.1.51 wrote it ('tool_use' / 'request' for an interrupt).
     Writes only what changes."""
     row = cur.execute("SELECT outcome, outcome_source, outcome_reason, status FROM USER_PROMPT WHERE prompt_id = ?",
                       (prompt_id,)).fetchone()
@@ -297,7 +297,7 @@ _TOKEN_COLUMNS = ("input_tokens", "cache_creation_tokens", "cache_read_tokens", 
 def upsert_tool_tokens(cur: sqlite3.Cursor, tool_id: str, message_id: Optional[str], tokens: Dict[str, int]) -> None:
     """The tool call's token row. The usage of a model request is on the row of its first
     call only (0 on its other calls), so a sum over TOOL_TOKENS counts each request once.
-    An existing row for the call (any id, e.g. one 0.1.53 wrote) is corrected in place, and
+    An existing row for the call (any id, e.g. one 0.1.51 wrote) is corrected in place, and
     only when a value differs."""
     want = tuple(int(tokens.get(c, 0) or 0) for c in _TOKEN_COLUMNS)
     existing = cur.execute(f"SELECT id, {', '.join(_TOKEN_COLUMNS)}, message_id FROM TOOL_TOKENS "

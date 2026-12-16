@@ -642,7 +642,7 @@ def handle_user_prompt():
 
         # -- A turn Claude Code started itself --------------------------------
         # Its own row, marked with its kind (message_kinds.SYSTEM_TURN_ROWS); with
-        # the switch off it gets no row, as in 0.1.53.
+        # the switch off it gets no row, as in 0.1.51.
         if is_system_turn and not kinds.SYSTEM_TURN_ROWS:
             print(json.dumps(_accepted))
             return
