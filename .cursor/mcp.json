@@ -4,8 +4,9 @@
       "type": "stdio",
       "command": "uv",
       "args": [
+        "tool",
         "run",
-        "--no-project",
+        "python",
         "${CURSOR_PLUGIN_ROOT}/scripts/start_mcp.py"
       ],
       "env": {

@@ -361,10 +361,11 @@ def _due(root: Path, name: str, interval: int) -> bool:
 
 def remove_parked(root: Path = PLUGIN_ROOT) -> None:
     """
-    Delete environments swapped out earlier, and builds a killed rebuild left.
-    One still in use stays for a later call.
+    Delete environments swapped out earlier, builds a killed rebuild left, and broken
+    environments the MCP launcher moved aside. One still in use stays for a later call.
     """
-    for parked in (*root.glob(".venv.unsigned-*"), *root.glob(".venv.signed-*")):
+    for parked in (*root.glob(".venv.unsigned-*"), *root.glob(".venv.signed-*"),
+                   *root.glob(".venv.broken-*")):
         if parked.name.startswith(".venv.signed-") and rebuild_in_progress(root):
             continue                      # the running rebuild's own build folder
         shutil.rmtree(parked, ignore_errors=True)

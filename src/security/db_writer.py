@@ -62,6 +62,7 @@ def write_finding(
                 "masked_value": f.masked_value,
                 "line_number": f.line_number,
                 **({"custom": True} if getattr(f, "custom", False) else {}),
+                **({"source": "attachment", "file": f.attachment} if getattr(f, "attachment", None) else {}),
                 **({"sources": _source_dicts(f.sources)} if getattr(f, "sources", ()) else {}),
             }
             for f in result.findings

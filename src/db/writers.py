@@ -331,25 +331,29 @@ class DatabaseWriter:
             # jsonl_prompt_id: the transcript's own prompt id when the hook knows it (Claude
             # Code 2.1.196+ sends it with UserPromptSubmit), so the Stop hook finds this row by
             # id instead of by text.
-            cursor.execute("""
-                INSERT INTO USER_PROMPT
-                (prompt_id, session_id, uuid, parent_uuid, prompt, timestamp, client_version,
-                 attachments, mode, git_branch, entrypoint, jsonl_prompt_id)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """, (
-                prompt_id,
-                session_id,
-                prompt_data.get("uuid"),
-                prompt_data.get("parent_uuid"),
-                prompt_text,
-                prompt_data["timestamp"],
-                prompt_data.get("client_version"),
-                prompt_data.get("attachments"),
-                prompt_data.get("mode"),
-                prompt_data.get("git_branch"),
-                prompt_data.get("entrypoint"),
-                prompt_data.get("jsonl_prompt_id"),
-            ))
+            # The data-capture columns (schema v5) are only named when the caller sets one,
+            # so a caller that never does (Cursor) keeps its exact 0.1.51 statement.
+            capture = {k: prompt_data[k] for k in ("input_kind", "command_name", "link_method")
+                       if prompt_data.get(k) is not None}
+            columns = ["prompt_id", "session_id", "uuid", "parent_uuid", "prompt", "timestamp", "client_version",
+                       "attachments", "mode", "git_branch", "entrypoint", "jsonl_prompt_id", *capture]
+            cursor.execute(
+                f"INSERT INTO USER_PROMPT ({', '.join(columns)}) VALUES ({', '.join('?' * len(columns))})",
+                (
+                    prompt_id,
+                    session_id,
+                    prompt_data.get("uuid"),
+                    prompt_data.get("parent_uuid"),
+                    prompt_text,
+                    prompt_data["timestamp"],
+                    prompt_data.get("client_version"),
+                    prompt_data.get("attachments"),
+                    prompt_data.get("mode"),
+                    prompt_data.get("git_branch"),
+                    prompt_data.get("entrypoint"),
+                    prompt_data.get("jsonl_prompt_id"),
+                    *capture.values(),
+                ))
 
             conn.commit()
             logger.debug(f"Wrote user prompt: {prompt_id}")

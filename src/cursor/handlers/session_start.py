@@ -77,6 +77,17 @@ def handle_session_start() -> None:
     except Exception as e:
         logger.debug(f"Signed Python check failed (non-fatal): {e}")
 
+    # The MCP server needs uv 0.5.26 or newer to start. With no user-facing output here,
+    # an older uv is reported by notification (once a day).
+    try:
+        from src.common import uv_minimum_version
+        too_old = uv_minimum_version.too_old_version_due()
+        if too_old:
+            uv_minimum_version.notify(too_old)
+            logger.warning(f"uv {uv_minimum_version.version_text(too_old)} is too old for the MCP server")
+    except Exception as e:
+        logger.debug(f"uv version check failed (non-fatal): {e}")
+
     try:
         hook_data = _read_stdin_data()
         logger.info(f"sessionStart full payload: {json.dumps(hook_data, default=str)}")

@@ -1,0 +1,18 @@
+{
+  "description": "CloudByte record of the shell commands a skill or command injects while it loads (they are no tool call, so no other hook sees them). Kept apart from hooks.json: a Claude Code release that does not know PreSkillShellCommand may reject the file that names it, so only this hook is lost there. Async: it records, it never blocks a command.",
+  "hooks": {
+    "PreSkillShellCommand": [
+      {
+        "matcher": "Bash|PowerShell",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "uv run -q --no-sync --directory \"${CLAUDE_PLUGIN_ROOT}\" -m src.main skill_shell_command",
+            "timeout": 60,
+            "async": true
+          }
+        ]
+      }
+    ]
+  }
+}

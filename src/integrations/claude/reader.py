@@ -8,7 +8,6 @@ Reads data from the .claude folder structure:
 """
 
 import json
-import os
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Generator
 
@@ -453,28 +452,3 @@ def parse_session_summary(content: str) -> Dict[str, Any]:
 
     return summary
 
-
-def get_current_session_id() -> Optional[str]:
-    """
-    Try to get the current session ID from environment or context.
-
-    This is a placeholder - in actual hook context, the session ID
-    would be provided by Claude Code.
-
-    Returns:
-        Optional[str]: Session ID if available
-    """
-    # Claude Code may provide this via environment variable or stdin
-    # This is a placeholder for actual implementation
-    return os.environ.get("CLAUDE_SESSION_ID")
-
-
-def get_current_pid() -> Optional[int]:
-    """
-    Try to get the current process ID.
-
-    Returns:
-        Optional[int]: PID if available
-    """
-    # Claude Code may provide this via environment variable or stdin
-    return os.environ.get("CLAUDE_PID", "").strip() or None

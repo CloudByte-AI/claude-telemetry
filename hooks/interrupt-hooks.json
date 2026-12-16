@@ -1,0 +1,17 @@
+{
+  "description": "CloudByte turn outcome when the user interrupts a turn (Stop does not fire then). Kept apart from hooks.json: a Claude Code release that does not know Interrupt may reject the file that names it, so only this hook is lost there.",
+  "hooks": {
+    "Interrupt": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "uv run -q --no-sync --directory \"${CLAUDE_PLUGIN_ROOT}\" -m src.main interrupt",
+            "timeout": 60,
+            "async": true
+          }
+        ]
+      }
+    ]
+  }
+}
