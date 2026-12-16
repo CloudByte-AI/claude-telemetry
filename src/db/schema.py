@@ -468,7 +468,8 @@ V5_TABLES_DDL = (
         reported_tool_count    INTEGER,
         started_at             DATETIME,
         ended_at               DATETIME,
-        link_method            TEXT     -- how parent_tool_use_id was found
+        link_method            TEXT,    -- how parent_tool_use_id was found
+        prompt                 TEXT     -- the instructions it was started with (the launching call's prompt)
     )
     """,
     # One row per run of an agent: the first run, and each continuation in a later turn.
@@ -620,6 +621,9 @@ V5_ADDED_COLUMNS = (
     # The record_observation tool call an observation came from: one observation per call,
     # whichever read saves it. NULL on rows from before, and from clients that give no id.
     ("HOOK_OBSERVATION", "tool_use_id", "TEXT"),
+    # A v5 table's column that arrived after the table: a database that already has AGENT
+    # gets it here (a new one gets it from the table's DDL).
+    ("AGENT", "prompt", "TEXT"),
 )
 
 V5_INDEXES = (

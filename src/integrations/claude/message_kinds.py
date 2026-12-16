@@ -200,9 +200,14 @@ def _task_notification(text: str) -> Classified:
 
 
 def _peer_text(text: str) -> str:
+    """The message without Claude Code's peer preamble and tags. Its line breaks are kept: a
+    message can be markdown (a subagent's report handed back), and its lists, headings and code
+    need them. Spaces at line ends and runs of blank lines are dropped. The id of the row does
+    not change with this: text_hash() normalises whitespace."""
     body = text.split(":", 1)[1] if text.startswith(PEER_PREFIX) and ":" in text else text
     body = re.sub(r"<[^>]+>", " ", body)
-    return re.sub(r"\s+", " ", body).strip()
+    lines = [line.rstrip() for line in body.splitlines()]
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip()
 
 
 # -- hook-time rules (UserPromptSubmit text) ---------------------------------------------

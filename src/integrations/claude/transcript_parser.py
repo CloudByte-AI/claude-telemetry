@@ -41,6 +41,8 @@ from src.integrations.claude.session_model import (
 )
 
 AGENT_TOOL_NAMES = frozenset({"Agent", "Task"})
+# The tool a subagent can end with to hand its report back ({"message": report}).
+HAND_BACK_TOOL = "SubagentHandback"
 
 # The type of each record field this parser reads, as Claude Code writes it (versions 2.1.145
 # to 2.1.337 use exactly these types). A value of another type is treated as missing
@@ -184,6 +186,7 @@ class _Builder:
         self.local_command_records: List[Dict[str, Any]] = []
         self.workflow_launches: Dict[str, ToolCall] = {}   # workflow run id -> its launching call
         self.saw_system_local_command = False
+        self.local_command_ids: Set[str] = set()            # uuids of system command records counted
 
     # -- helpers -------------------------------------------------------------------------
     def agent_of(self, rec: Dict[str, Any]) -> Optional[str]:
@@ -513,9 +516,19 @@ class _Builder:
         if sub == "local_command":
             self.saw_system_local_command = True
             run = rec.get("commandRun") if isinstance(rec.get("commandRun"), dict) else {}
-            name = run.get("command") or kinds.tags(str(rec.get("content") or "")).get("command-name")
-            name = (name or "").lstrip("/") or None
+            tagged = kinds.tags(str(rec.get("content") or "")).get("command-name")
+            name = (run.get("command") or tagged or "").lstrip("/") or None
+            # Claude Code can write one command as two records: the command, then its output
+            # (with no command name of its own) as the command's child. One command, one event.
+            parent = self.model.events.get(rec.get("parentUuid") or "")
+            if (parent is not None and parent.event_type == "local_command" and not tagged
+                    and parent.event_id in self.local_command_ids):
+                if parent.name is None:
+                    parent.name = name
+                return
             self.add_event(uid, "local_command", name, None, {}, ts)
+            if uid:
+                self.local_command_ids.add(uid)
         elif sub == "compact_boundary":
             meta = rec.get("compactMetadata") if isinstance(rec.get("compactMetadata"), dict) else {}
             details = {k: meta.get(k) for k in ("trigger", "preTokens", "postTokens", "durationMs")
@@ -844,6 +857,16 @@ class _Builder:
                 elif m.text:
                     m.role = "final" if m is final else "narration"
 
+    def hand_back_text(self, run) -> str:
+        """The report of the run's last hand-back call ({"message": text}), or ''."""
+        for tool_use_id in reversed(run.tool_use_ids):
+            call = self.model.tools.get(tool_use_id)
+            if call is not None and call.name == HAND_BACK_TOOL and isinstance(call.input, dict):
+                text = call.input.get("message")
+                if isinstance(text, str) and text.strip():
+                    return text
+        return ""
+
     def finish_agents(self) -> None:
         for agent in self.model.agents.values():
             meta = agent.meta or {}
@@ -865,6 +888,11 @@ class _Builder:
                     want = re.sub(r"\s+", " ", hint).strip()
                     final = next((m for m in reversed(texts) if re.sub(r"\s+", " ", m.text).strip() == want), final)
                 run.final_text = hint if hint.strip() else (final.text if final else "")
+                # A subagent can end by handing its report back through a tool call instead of
+                # a reply: that report is what the main conversation received.
+                handed = self.hand_back_text(run)
+                if handed:
+                    run.final_text = handed
                 for seq, m in enumerate(msgs, start=1):
                     m.seq = seq
                     if m.is_synthetic:

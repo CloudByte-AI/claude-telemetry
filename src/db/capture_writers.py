@@ -349,7 +349,7 @@ def refresh_io_tokens(cur: sqlite3.Cursor, prompt_id: str) -> bool:
 
 _AGENT_FILL = ("agent_type", "is_built_in", "description", "parent_tool_use_id", "parent_agent_id", "spawn_depth",
                "launch_prompt_id", "launch_jsonl_prompt_id", "request_shape", "is_fork", "workflow_id",
-               "workflow_phase", "requested_model", "started_at", "link_method")
+               "workflow_phase", "requested_model", "started_at", "link_method", "prompt")
 _AGENT_LATEST = ("status", "reported_total_tokens", "reported_duration_ms", "reported_tool_count", "ended_at", "model")
 
 

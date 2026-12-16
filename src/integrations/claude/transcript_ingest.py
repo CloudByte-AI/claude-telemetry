@@ -412,6 +412,10 @@ class _Ingest:
             reported = agent.reported if isinstance(agent.reported, dict) else {}
             latest = runs[-1]
             shape = meta.get("requestShape") or ("background" if launch_input.get("run_in_background") else None)
+            # The instructions it was started with: the launching call's input, else the copy in
+            # the call's result (when the launching call is outside this read).
+            prompt = next((p for p in (launch_input.get("prompt"), reported.get("prompt"))
+                           if isinstance(p, str) and p.strip()), None)
             w.upsert_agent(self.cur, {
                 "agent_id": agent.agent_id, "session_id": self.session_id,
                 "agent_type": meta.get("agentType") or launch_input.get("subagent_type"),
@@ -429,7 +433,7 @@ class _Ingest:
                 "reported_tool_count": reported.get("totalToolUseCount"),
                 "started_at": _ist(runs[0].started_at),
                 "ended_at": _ist(latest.ended_at) if latest.status in ("completed", "interrupted") else None,
-                "link_method": agent.link_method})
+                "link_method": agent.link_method, "prompt": prompt})
             for run in runs:
                 if run.jsonl_prompt_id in self.history or self.old_record(run.jsonl_prompt_id, run.started_at):
                     continue
