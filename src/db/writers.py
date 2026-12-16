@@ -332,7 +332,7 @@ class DatabaseWriter:
             # Code 2.1.196+ sends it with UserPromptSubmit), so the Stop hook finds this row by
             # id instead of by text.
             # The data-capture columns (schema v5) are only named when the caller sets one,
-            # so a caller that never does (Cursor) keeps its exact 0.1.51 statement.
+            # so a caller that never does (Cursor) keeps its exact 0.1.53 statement.
             capture = {k: prompt_data[k] for k in ("input_kind", "command_name", "link_method")
                        if prompt_data.get(k) is not None}
             columns = ["prompt_id", "session_id", "uuid", "parent_uuid", "prompt", "timestamp", "client_version",

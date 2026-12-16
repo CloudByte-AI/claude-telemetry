@@ -99,7 +99,7 @@ def _ist(ts: Any) -> Optional[str]:
 
 
 def _tool_json(value: Any) -> str:
-    # The 0.1.51 Stop path stored JSON text of a JSON string; readers expect that.
+    # The 0.1.53 Stop path stored JSON text of a JSON string; readers expect that.
     return json.dumps(json.dumps(value))
 
 
