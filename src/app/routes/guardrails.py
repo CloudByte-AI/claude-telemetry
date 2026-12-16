@@ -119,6 +119,7 @@ async def claude_pre_tool_use(request: Request) -> JSONResponse:
     try:
         from src.handlers.pre_tool_use import (
             PROJECT_DIR_HEADER, decide_payload, normalise, note_if_shown, remember_if_approved,
+            trust_if_approved,
         )
 
         # The hook's CLAUDE_PROJECT_DIR, forwarded like the kill switch; this
@@ -134,6 +135,7 @@ async def claude_pre_tool_use(request: Request) -> JSONResponse:
                 logger.debug(f"guardrails: audit spool write failed (non-fatal): {exc}")
         if decision.is_opinion:
             note_if_shown(decision, normalise(payload, project_dir), logger)
+            trust_if_approved(decision, normalise(payload, project_dir), logger)
         if decision.memory_key:
             remember_if_approved(decision, normalise(payload, project_dir), logger)
 

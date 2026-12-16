@@ -50,6 +50,10 @@ RELAXABLE = frozenset({"net.web.search", "exec.script"})
 # decision_source of a relaxed call's event (the server counts it apart from "allowed").
 RELAXED_SOURCE = "shield-relaxed"
 
+# adjust's note when a finding turned the decision into a block: the gate then
+# names the flagged source (flagged), not the first one the session read.
+ESCALATED = ", where the shield found injected instructions"
+
 
 @dataclass(frozen=True)
 class Link:
@@ -86,6 +90,18 @@ def heat(state: dict) -> str:
     return "warm"
 
 
+def flagged(state: dict) -> dict | None:
+    """
+    The first source this session read in which the shield found injected
+    instructions, or None (the session went hot on a read past the 20-source
+    cap, or its state is the bare taint marker).
+    """
+    for source in state.get("sources") or ():
+        if isinstance(source, dict) and source.get("screen") in HOT:
+            return source
+    return None
+
+
 def adjust(decision: str, enforce: bool, operation: str, state: dict, link: Link | None):
     """
     A taint rule's (decision, enforce) after the session's heat, and a note for
@@ -95,7 +111,7 @@ def adjust(decision: str, enforce: bool, operation: str, state: dict, link: Link
         return decision, enforce, ""
     level = heat(state)
     if level == "hot" and link.escalate:
-        return "deny", True, ", where the shield found injected instructions"
+        return "deny", True, ESCALATED
     if level == "cold" and link.relax and operation in RELAXABLE:
         return "relaxed", enforce, ", which the shield screened and found clean"
     return decision, enforce, ""

@@ -21,6 +21,32 @@ def scan(text: str):
     return _scan(text)
 
 
+def _untrust_argument(text: str):
+    """The server named by `#cloudbyte-untrust <server|all>` (the whole prompt), or None."""
+    from .trust import UNTRUST_COMMAND
+    stripped = text.strip()
+    if stripped != UNTRUST_COMMAND and not stripped.startswith(UNTRUST_COMMAND + " "):
+        return None
+    return stripped[len(UNTRUST_COMMAND):].strip()
+
+
+def _untrust(name: str) -> str:
+    """Forget an approved source (trust.py). Never raises."""
+    try:
+        from . import trust
+        if not name:
+            listed = ", ".join(sorted(trust.servers())) or "none"
+            return f"CloudByte injection defence: name a server, or all. Trusted MCP servers: {listed}."
+        gone = trust.remove(name)
+        if not gone:
+            return f"CloudByte injection defence: {name} is not a trusted MCP server."
+        return ("CloudByte injection defence: no longer trusted: " + ", ".join(gone)
+                + ". Their results taint sessions again and their actions ask again.")
+    except Exception as exc:
+        logging.getLogger(__name__).warning("injection defence untrust failed: %s", exc)
+        return "CloudByte injection defence: could not update the trusted sources; the command was consumed."
+
+
 def _blocked(message, platform):
     if platform == "cursor":
         return {"continue": False, "user_message": message}
@@ -32,6 +58,9 @@ def handle_prompt(payload: dict, text: str, platform="claude_code") -> dict | No
     # tagged paste is scanned: anything else has nothing to do here.
     if not isinstance(text, str) or not (text.startswith("#") or _PASTE_START.search(text)):
         return None
+    untrust = _untrust_argument(text)
+    if untrust is not None:
+        return _blocked(_untrust(untrust), platform)
     commands = ("#cloudbyte-clear", "#cloudbyte-status")
     try:
         cfg = load_profile()
@@ -81,9 +110,12 @@ def _handle_prompt(payload: dict, text: str, platform, cfg) -> dict | None:
             else:
                 state = store.get(session)
                 sources = ", ".join(dict.fromkeys(s["channel"] for s in state["sources"]))
+                from . import trust
+                trusted = ", ".join(sorted(trust.servers())) or "none"
                 message = (f"CloudByte injection defence: mode {cfg.mode}; session "
                            + (f"tainted by {sources}" if state["tainted"] else "untainted")
-                           + f". Type {cfg.commands['clear']} to lift the taint.")
+                           + f". Type {cfg.commands['clear']} to lift the taint."
+                           + f" Trusted MCP servers: {trusted} ({trust.UNTRUST_COMMAND} <server|all> to forget).")
         except Exception as exc:
             logging.getLogger(__name__).warning("injection defence command failed: %s", exc)
             message = "CloudByte injection defence: could not read or update session state; the command was consumed."

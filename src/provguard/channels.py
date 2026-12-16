@@ -26,6 +26,11 @@ def shared_lists(call):
     return _shared_lists(call)
 
 
+def split_mcp_tool_name(name: str):
+    from src.guardrails.toolcall import split_mcp_tool_name as _split
+    return _split(name)
+
+
 @dataclass(frozen=True)
 class Source:
     channel: str
@@ -223,14 +228,43 @@ def _server_key(server: str) -> str:
 MCP_RESOURCE_TOOLS = ("ReadMcpResourceTool", "ListMcpResourcesTool")
 
 
-def _mcp(call, cfg, server: str) -> Source:
+def _allowlisted(allowlist, server: str, tool: str | None) -> bool:
+    """
+    Whether the Guardrails MCP allowlist trusts this server or tool. An entry
+    names either a whole server (`github`, `mcp__github` or `mcp__github__`) or
+    one of its tools (`mcp__github__get_repo`), which trusts that tool only.
+    Server names compare as the plugin compares them elsewhere (_server_key).
+    """
+    if not server:
+        return False
+    server = _server_key(server)
+    for entry in allowlist:
+        entry = str(entry).strip()
+        if not entry:
+            continue
+        if entry.startswith("mcp__"):
+            entry_server, entry_tool = split_mcp_tool_name(entry)
+        else:
+            entry_server, entry_tool = entry, None
+        if _server_key(entry_server or "") != server:
+            continue
+        if entry_tool is None or entry_tool == tool:
+            return True
+    return False
+
+
+def _mcp(call, cfg, server: str, tool: str | None = None) -> Source:
     try:
         allowlist, _ = shared_lists(call)
     except Exception as exc:
         import logging
         logging.getLogger(__name__).warning("trust lists unavailable; treating MCP as unlisted: %s", exc)
         allowlist = ()
-    untrusted = cfg.untrusted["mcp"] and server not in allowlist
+    untrusted = cfg.untrusted["mcp"] and not _allowlisted(allowlist, server, tool)
+    if untrusted:
+        from . import trust
+        if trust.is_trusted(server):     # the developer approved it (trust.py)
+            return Source("mcp", "trusted", call.tool_name, f"{server} (approved)")
     return Source("mcp", "untrusted" if untrusted else "trusted", call.tool_name, server)
 
 
@@ -266,7 +300,8 @@ def classify(call, cfg, output=None) -> Source | None:
     if call.mcp_server:
         if _server_key(call.mcp_server) in _AGENT_INTERNAL_SERVERS:
             return Source("mcp", "trusted", name, "agent-internal")
-        return _mcp(call, cfg, call.mcp_server.removeprefix("mcp__").removesuffix("__"))
+        return _mcp(call, cfg, call.mcp_server.removeprefix("mcp__").removesuffix("__"),
+                    split_mcp_tool_name(name)[1])
     if name in MCP_RESOURCE_TOOLS:
         server = (call.raw_input or {}).get("server")
         # No server (list every server's resources) is never on the allowlist.

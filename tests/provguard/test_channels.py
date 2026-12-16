@@ -30,6 +30,38 @@ def test_mcp_allowlist_is_exact(monkeypatch):
     assert not channels.classify(call, load_profile()).taints
 
 
+@pytest.mark.parametrize("entry,tool,taints", [
+    # A server, however it is written, trusts every tool on it.
+    ("tickets", "mcp__tickets__lookup", False),
+    ("mcp__tickets", "mcp__tickets__lookup", False),
+    ("mcp__tickets__", "mcp__tickets__lookup", False),
+    (" tickets ", "mcp__tickets__lookup", False),
+    # A tool name trusts that tool only.
+    ("mcp__tickets__lookup", "mcp__tickets__lookup", False),
+    ("mcp__tickets__lookup", "mcp__tickets__update", True),
+    # Another server, or a name that only starts the same, stays untrusted.
+    ("tickets", "mcp__tickets_admin__lookup", True),
+    ("mcp__tickets__lookup", "mcp__other__lookup", True),
+    ("ticket", "mcp__tickets__lookup", True),
+    ("", "mcp__tickets__lookup", True),
+    # Dashes and underscores in a server name compare alike, as for the plugin's own server.
+    ("my-tickets", "mcp__my_tickets__lookup", False),
+])
+def test_mcp_allowlist_takes_server_or_tool_names(monkeypatch, entry, tool, taints):
+    monkeypatch.setattr(channels, "shared_lists", lambda c: ((entry,), ()))
+    call = normalise({"tool_name": tool, "tool_input": {}, "session_id": "s"})
+    assert channels.classify(call, load_profile()).taints is taints
+
+
+@pytest.mark.parametrize("entry,taints", [("tickets", False), ("mcp__tickets", False), ("mcp__tickets__lookup", True)])
+def test_mcp_resource_reads_need_a_server_entry(monkeypatch, entry, taints):
+    # Reading a server's resources is not one of its tools, so a tool entry does not cover it.
+    monkeypatch.setattr(channels, "shared_lists", lambda c: ((entry,), ()))
+    call = normalise({"tool_name": "ReadMcpResourceTool", "tool_input": {"server": "tickets", "uri": "x"},
+                      "session_id": "s"})
+    assert channels.classify(call, load_profile()).taints is taints
+
+
 def test_both_post_events_taint_and_record_only_the_first_transition():
     payload = {"tool_name": "mcp__tickets__lookup", "tool_input": {}, "session_id": "s", "cwd": "/repo", "tool_response": "hello"}
     post_tool.handle(payload)

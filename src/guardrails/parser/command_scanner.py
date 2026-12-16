@@ -133,6 +133,7 @@ _WRAPPERS: dict[str, int] = {
     "timeout": 1,     # timeout 30 <cmd>
     "xargs": 0,
     "watch": 0,
+    "busybox": 0,     # busybox nc ... runs its nc applet
 }
 
 # Package runners: they run a tool from a package, so the tool is the command

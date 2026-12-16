@@ -451,6 +451,22 @@ def _provenance_post(raw: bytes, failed: bool = False, screened=None) -> dict | 
         return None
 
 
+def _settle_writes(raw: bytes, failed: bool = False) -> None:
+    """
+    The file marks this call's PreToolUse staged (src/provguard/pending.py), applied
+    now that the write ran, to the files it changed. One directory listing when
+    nothing waits. Never raises.
+    """
+    try:
+        from src.provguard.fastpath import pending_waits
+        if not pending_waits():
+            return
+        from src.provguard.pending import settle_raw
+        settle_raw(raw, failed)
+    except Exception:
+        pass
+
+
 def _shield_screen(raw: bytes, failed: bool = False):
     """The shield's Screened result for this tool result (src/shield/hooks.py), or None.
     Never raises: a shield failure must never touch the tool call."""
@@ -497,6 +513,7 @@ def _defence_post(raw: bytes, failed: bool = False) -> dict | None:
     (src/provguard/link.py). The shield's replacement wins: it ran on the
     original output and knows what it removed. Never raises.
     """
+    _settle_writes(raw, failed)
     screened = _shield_screen(raw, failed)
     tracked = _provenance_post(raw, failed, screened)
     # Provguard's taint notice reads first; the shield's replacement, if any, wins.

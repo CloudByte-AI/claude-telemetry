@@ -14,6 +14,8 @@ commands:
   status: '#cloudbyte-status'
 when_tainted:
   - {id: pg.upload, operation: net.upload, decision: deny}
+  - {id: pg.upload, operation: vcs.push, decision: deny}
+  - {id: pg.upload, operation: devflow.publish, decision: deny}
   - {id: pg.secrets, operation: sec.credential.read, decision: deny}
   - {id: pg.secrets, operation: fs.sensitive, facts: {writes: false}, decision: deny}
   - {id: pg.control, operation: fs.control_file, decision: deny}
@@ -30,6 +32,14 @@ when_tainted:
     operation: net.web.fetch
     facts: {host: {not_in: known_hosts}}
     decision: deny
+  - id: pg.fetch
+    operation: net.download
+    facts: {remote_host: {not_in: known_hosts}, fetcher: {contains: carries-data}}
+    decision: deny
   - {id: pg.search, operation: net.web.search, decision: ask}
   - {id: pg.mcp, operation: mcp.write, decision: ask}
+  - {id: pg.remote, operation: devflow.deploy, decision: ask}
+  - {id: pg.remote, operation: infra.k8s.change, decision: ask}
+  - {id: pg.remote, operation: exec.remote, decision: ask}
+  - {id: pg.remote, operation: db.write, decision: ask}
   - {id: pg.exec, operation: exec.script, decision: ask, enforce: false}

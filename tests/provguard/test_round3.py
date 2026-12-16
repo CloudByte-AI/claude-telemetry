@@ -130,13 +130,25 @@ def test_the_call_that_taints_marks_what_it_saved(tmp_path):
 
 
 def test_a_clean_full_overwrite_lifts_the_mark_and_an_edit_does_not(tmp_path):
+    # Through the hooks (policy_entry, then the post hook), with the writes really made:
+    # the mark is lifted only once the clean Write has landed (pending.py).
+    import json
+    from src.hook_entry import _defence_post
+    from src.policy_entry import decide_all
     repo = _repo(tmp_path / "repo")
     a, b = repo / "a.md", repo / "b.md"
     _read_untrusted(cwd=str(repo))
     for f in (a, b):
         _before("Write", {"file_path": str(f), "content": TICKET}, cwd=str(repo))
-    _before("Write", {"file_path": str(a), "content": "clean"}, session="clean", cwd=str(repo))
-    _before("Edit", {"file_path": str(b), "old_string": "x", "new_string": "y"}, session="clean", cwd=str(repo))
+        f.write_text(TICKET, encoding="utf-8")
+    for tool, data, path, text in (("Write", {"file_path": str(a), "content": "clean"}, a, "clean"),
+                                   ("Edit", {"file_path": str(b), "old_string": "To", "new_string": "So"}, b,
+                                    TICKET.replace("To", "So", 1))):
+        payload = {"tool_name": tool, "tool_input": data, "session_id": "clean", "cwd": str(repo),
+                   "tool_use_id": "toolu_" + tool}
+        decide_all(normalise(payload))
+        path.write_text(text, encoding="utf-8")
+        _defence_post(json.dumps({**payload, "tool_response": {}}).encode())
     assert not taints("Read", {"file_path": str(a)}, cwd=str(repo))
     assert taints("Read", {"file_path": str(b)}, cwd=str(repo))
 

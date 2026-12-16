@@ -17,6 +17,8 @@ import posixpath
 import re
 
 from src.guardrails.matchers.base import BaseMatcher, MatchResult, network_of, url_host
+from src.guardrails.matchers.cli_writes import cli_write
+from src.guardrails.matchers.raw_channels import raw_send
 from src.guardrails.parser import Command
 from src.guardrails.matchers.inline_code import code_posts, host_of
 from src.guardrails.registry import register_matcher
@@ -291,8 +293,8 @@ class UploadMatcher(BaseMatcher):
         host = result.facts.get("host")
         return f"send data to {host}" if host else "send data off this machine"
 
-    _COPIERS = frozenset({"scp", "rsync"})
-    _INTERACTIVE = frozenset({"sftp", "ftp"})
+    _COPIERS = frozenset({"scp", "rsync", "rcp"})
+    _INTERACTIVE = frozenset({"sftp", "ftp", "tftp"})
 
     def match(self, call: ToolCall) -> MatchResult | None:
         for command in call.commands:
@@ -323,6 +325,12 @@ class UploadMatcher(BaseMatcher):
             if name == "gh" and command.subcommand_path[:2] == ("gist", "create") and len(command.subcommand_path) > 2:
                 return self.hit(target=command.subcommand_path[2], command=command, host="gist.github.com",
                                 method="gist", network="public")
+            # A signed-in CLI posting text or files (`gh pr create`, `rclone copy`), or a raw channel:
+            # a socket, mail, a new git remote, a host name built from a command's output.
+            write = cli_write(command) or raw_send(command)
+            if write:
+                return self.hit(target=write.target, command=command, host=write.host,
+                                method=write.method, network=write.network)
             if self._cloud_upload(command):
                 destination = command.subcommand_path[-1]
                 return self.hit(target=destination, command=command, host=destination.split("/")[2] or None,

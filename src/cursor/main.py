@@ -127,6 +127,13 @@ def _stand_down_taint(raw: bytes, failed: bool) -> None:
     own install. Never raises, never prints.
     """
     try:
+        from src.provguard.fastpath import pending_waits
+        if pending_waits():
+            from src.provguard import pending
+            pending.settle_raw(raw, failed)
+    except Exception:
+        pass
+    try:
         from src.provguard import fastpath
         payload = fastpath._parse(raw)
         if not fastpath.cursor_payload_may_taint(payload):

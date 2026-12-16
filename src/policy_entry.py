@@ -29,7 +29,14 @@ def _provguard_decide(call) -> Decision:
     # gate.decide() has no opinion for an untainted session in any mode; the
     # state files say so without loading the profile or taking the state lock.
     from src.provguard import fastpath
-    if fastpath.disabled() or fastpath.session_state(call.session_id) is False:
+    if fastpath.disabled():
+        return Decision(module="provguard")
+    if fastpath.session_state(call.session_id) is False:
+        # A clean session's whole-file Write still lifts a mark (fastpath.pre_tool_skip
+        # lets it through for this), once its post hook sees the write land.
+        if call.tool_name == "Write" and call.file_paths and fastpath.marked_keys():
+            from src.provguard.gate import unmark_overwrites
+            unmark_overwrites(call)
         return Decision(module="provguard")
     from src.provguard.gate import decide
     return decide(call)
