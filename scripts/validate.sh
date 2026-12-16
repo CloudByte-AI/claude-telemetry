@@ -247,6 +247,29 @@ else
     fi
 fi
 
+# The MCP server (the observation tool) starts through `uv tool run python`, which needs
+# uv 0.5.26 or newer. An older uv still runs everything else, so this only warns: an
+# existing uv is the user's own tool, updated when they choose.
+UV_MINIMUM_VERSION="0.5.26"
+
+uv_update_hint() {
+    local installed
+    installed="$(printf '%s\n' "$1" | sed -n 's/^.*uv \([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\).*$/\1/p' | head -n 1)"
+    [ -n "$installed" ] || return 0
+    # awk exits 0 when the installed version is older than the minimum.
+    awk -v a="$installed" -v b="$UV_MINIMUM_VERSION" 'BEGIN {
+        split(a, x, "."); split(b, y, ".")
+        for (i = 1; i <= 3; i++) { if (x[i] + 0 < y[i] + 0) exit 0; if (x[i] + 0 > y[i] + 0) exit 1 }
+        exit 1 }' || return 0
+    log "uv $installed is older than $UV_MINIMUM_VERSION - the observation tool cannot start"
+    printf '%s\n' "${C_YELLOW}[WARN]${C_NC} uv $installed is older than $UV_MINIMUM_VERSION, so the CloudByte observation tool cannot start."
+    printf '%s\n' "  To fix it:"
+    printf '%s\n' "  1. Run: uv self update"
+    printf '%s\n' "  2. Restart Claude Code or Cursor."
+}
+
+uv_update_hint "$UV_VERSION"
+
 # ── Python ─────────────────────────────────────────────────────────────────────
 
 printf '\n'

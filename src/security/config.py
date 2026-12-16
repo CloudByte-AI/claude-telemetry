@@ -101,6 +101,9 @@ class SecurityConfig:
     enabled: bool = False
     plan: str = "standard"
     scope: str = "both"
+    # Scan the files a prompt attaches (src/security/attachments.py). Profile key
+    # `scan_attachments`, on unless a profile says false; merged, any profile wanting it wins.
+    scan_attachments: bool = True
     prompt_config: ScanConfig = field(default_factory=ScanConfig)
     response_config: ScanConfig = field(default_factory=ScanConfig)
     # Every enabled profile that applied (PolicySource), global first.
@@ -352,6 +355,7 @@ def _parse_config(raw: dict[str, Any], cwd: str | None = None, strict: bool = Fa
         enabled=bool(raw.get("enabled", False)),
         plan=str(raw.get("plan", "standard")),
         scope=str(raw.get("scope", "both")),
+        scan_attachments=raw.get("scan_attachments", True) is not False,
         prompt_config=prompt_config,
         response_config=response_config,
     )
@@ -517,6 +521,7 @@ def _merge(profiles: list[tuple[PolicySource, "SecurityConfig"]]) -> SecurityCon
         enabled=True,
         plan=plan,
         scope=scope,
+        scan_attachments=any(cfg.scan_attachments for _, cfg in profiles),
         prompt_config=_merge_scan_configs([(source, cfg.prompt_config) for source, cfg in profiles]),
         response_config=_merge_scan_configs([(source, cfg.response_config) for source, cfg in profiles]),
         sources=tuple(source for source, _ in profiles),
@@ -613,6 +618,7 @@ def load_security_config(
         merged = _merge(enabled)
         # One profile: its own plan and scope, configs with sources attached.
         return SecurityConfig(enabled=True, plan=cfg.plan, scope=cfg.scope,
+                              scan_attachments=cfg.scan_attachments,
                               prompt_config=merged.prompt_config,
                               response_config=merged.response_config,
                               sources=(source,))

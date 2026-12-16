@@ -1,0 +1,17 @@
+{
+  "description": "CloudByte turn outcome when a turn ends on an API error (Stop does not fire then). Kept apart from hooks.json: a Claude Code release that does not know StopFailure may reject the file that names it, so only this hook is lost there.",
+  "hooks": {
+    "StopFailure": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "uv run -q --no-sync --directory \"${CLAUDE_PLUGIN_ROOT}\" -m src.main stop_failure",
+            "timeout": 60,
+            "async": true
+          }
+        ]
+      }
+    ]
+  }
+}

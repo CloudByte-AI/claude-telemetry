@@ -252,6 +252,11 @@ class StateStore:
                     aside.unlink(missing_ok=True)
             except OSError:
                 pass
+        try:
+            from .pending import sweep as sweep_pending
+            sweep_pending()     # staged marks of writes that never ran (rejected, blocked)
+        except Exception:
+            pass
         return removed
 
     def maintain(self):

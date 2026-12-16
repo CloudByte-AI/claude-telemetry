@@ -21,7 +21,7 @@ src/guardrails/workspaces.py. Every file has the same format:
       mcp:  [ ... ]
       web:  [ ... ]
     allowlist: []                 # exact commands/paths that never match
-    mcp_allowlist: []             # MCP tools considered governed
+    mcp_allowlist: []             # MCP servers or tools whose results never taint (provguard)
     known_hosts: []
     models: {mode: block, block: []}  # which AI models are allowed (model_access.py)
     ui_categories: {...}          # any `ui_` key: an editor's own data, never read here

@@ -5,7 +5,7 @@ from src.handlers.pre_tool_use import normalise
 def test_default_is_observe_with_execution_measured_only():
     cfg = load_profile()
     assert cfg.mode == "observe"
-    assert {r.id for r in cfg.when_tainted} == {"pg.upload", "pg.secrets", "pg.control", "pg.instructions", "pg.script-write", "pg.download-exec", "pg.fetch", "pg.search", "pg.mcp", "pg.exec"}
+    assert {r.id for r in cfg.when_tainted} == {"pg.upload", "pg.secrets", "pg.control", "pg.instructions", "pg.script-write", "pg.download-exec", "pg.fetch", "pg.search", "pg.mcp", "pg.remote", "pg.exec"}
     assert all(not r.enforce for r in cfg.when_tainted if r.id == "pg.exec")
 
 

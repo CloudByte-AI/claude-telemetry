@@ -270,6 +270,22 @@ def remember_if_approved(decision: Decision, call: ToolCall, logger=None) -> Non
             logger.debug(f"guardrails: could not note the ask for remembering (non-fatal): {exc}")
 
 
+def trust_if_approved(decision: Decision, call: ToolCall, logger=None) -> None:
+    """
+    For an injection-defence ask the user is shown on an MCP call: stage the
+    server, so the post hook remembers it as trusted if the tool runs
+    (src/provguard/trust.py). Never raises.
+    """
+    if decision.action != ASK or not call.mcp_server:
+        return
+    try:
+        from src.provguard.trust import stage_if_asked
+        stage_if_asked(decision, call)
+    except Exception as exc:
+        if logger is not None:
+            logger.debug(f"injection defence: could not note the ask for trusting (non-fatal): {exc}")
+
+
 def note_if_shown(decision: Decision, call: ToolCall, logger=None) -> None:
     """
     For an ask the user is shown: mark it, so the PostToolUse hook can record
@@ -308,6 +324,7 @@ def _record(decision: Decision, payload: dict, logger, project_dir: str | None =
 
     note_if_shown(decision, call, logger)
     remember_if_approved(decision, call, logger)
+    trust_if_approved(decision, call, logger)
 
     if decision.is_opinion:
         try:

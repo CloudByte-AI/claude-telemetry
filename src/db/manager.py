@@ -151,6 +151,13 @@ class DatabaseManager:
                 )
             else:
                 logger.debug("Database schema already at current version")
+                # A database whose change log a build before SYNC_SOURCE set up gets it now
+                # (src/db/sync_change_log.py): one sqlite_master read when it is already there.
+                from src.db.sync_change_log import ensure_sync_source, needs_sync_source
+                if needs_sync_source(self._connection):
+                    ensure_sync_source(self._connection.cursor())
+                    self._connection.commit()
+                    logger.info("Sync change log: SYNC_SOURCE created")
 
             self._schema_checked = True
 

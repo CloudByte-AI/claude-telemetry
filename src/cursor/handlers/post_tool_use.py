@@ -101,6 +101,14 @@ def provenance_context(hook_data: dict, failed: bool = False, record: bool = Tru
     flagged = (getattr(screened, "level", None) in ("injection", "severe")
                and bool(getattr(screened, "escalate", False)))
     try:
+        # The file marks this call's preToolUse staged, now that the write ran (pending.py).
+        from src.provguard.fastpath import pending_waits
+        if pending_waits():
+            from src.provguard import pending
+            pending.settle(hook_data.get("tool_use_id"), failed)
+    except Exception as e:
+        logger.warning(f"Injection defence could not settle file marks: {e}")
+    try:
         from src.provguard import fastpath
         if not flagged and not fastpath.cursor_payload_may_taint(hook_data):
             if not fastpath.disabled() and fastpath.sweep_due():

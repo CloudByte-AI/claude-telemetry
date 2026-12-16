@@ -208,7 +208,10 @@ def handle_before_submit_prompt() -> None:
         if _provenance_output is not None:
             print(json.dumps(_provenance_output))
             return
-        logger.info(f"beforeSubmitPrompt full payload: {json.dumps(hook_data, default=str)}")
+        # The prompt is logged by length only: this runs before the security scan,
+        # so its text could hold the very secret or keyword the scan blocks.
+        _logged = {**hook_data, "prompt": f"<{len(_provenance_text)} characters>"} if "prompt" in hook_data else hook_data
+        logger.info(f"beforeSubmitPrompt payload: {json.dumps(_logged, default=str)}")
         debug(f"payload keys: {list(hook_data.keys())}")
 
         prompt_id = hook_data.get("generation_id")
@@ -270,6 +273,20 @@ def handle_before_submit_prompt() -> None:
             debug(f"Prompt blocked by security scan - session_id={session_id}")
             print(json.dumps(block_response))
             return
+
+        # -- Files attached to the prompt ---------------------------------------
+        # Cursor sends their text with the prompt: a secret in one, or a guardrails read
+        # rule against it, blocks the prompt here (src/cursor/handlers/prompt_attachments.py).
+        # Never blocks on its own failure.
+        if attachments:
+            from src.cursor.handlers.prompt_attachments import check_prompt as check_attachments
+            attached = check_attachments(hook_data, prompt_text, session_id=session_id, prompt_id=prompt_id,
+                                         cwd=cwd, workspace_roots=workspace_roots, logger=logger)
+            if attached is not None and attached.verdict.block:
+                debug(f"Prompt blocked by an attached file check - session_id={session_id}")
+                print(json.dumps({"continue": False, "user_message": attached.verdict.block_text()}), flush=True)
+                attached.notify()
+                return
 
         # -- Model access: block a prompt sent with a blocked model -----------
         # Before the USER_PROMPT write: a blocked prompt never ran. Fails open.

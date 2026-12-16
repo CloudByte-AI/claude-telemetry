@@ -246,15 +246,19 @@ def pre_tool_skip(raw, platform: str = "claude") -> bool:
             return True
         enforce = maybe_enforce()
         stored = any_session_state()
-        if not stored and not enforce:
+        # Marks outlive session state (30 days against 7), so they are checked apart.
+        marks = marked_keys()
+        if not stored and not enforce and not marks:
             return True
         payload = _parse(raw)
         session = payload.get("conversation_id" if platform == "cursor" else "session_id")
         if not isinstance(session, str) or not session:
             return False
-        # A clean session's whole-file Write lifts a mark (gate._unmark_overwrites).
-        if payload.get("tool_name") == "Write" and marked_keys():
+        # A clean session's whole-file Write lifts a mark (gate.unmark_overwrites).
+        if payload.get("tool_name") == "Write" and marks:
             return False
+        if not stored and not enforce:
+            return True
         if stored and session_state(session) is not False:
             return False
         return not (enforce and could_touch_state(payload))
@@ -604,6 +608,20 @@ def shell_may_taint(command: str) -> bool:
 
 
 _SCRIPT_SUFFIXES = (".py", ".js", ".mjs", ".cjs", ".ts", ".mts", ".sh", ".bash", ".zsh", ".ps1", ".rb", ".pl", ".php")
+
+
+# -- staged file marks (pending.py) ------------------------------------------------
+
+_PENDING = "pending"     # pending.PENDING; asserted equal in test_pending.py
+
+
+def pending_waits() -> bool:
+    """Whether any write's file marks wait for its post hook (pending.any_pending, os only)."""
+    try:
+        with os.scandir(os.path.join(directory(), _PENDING)) as entries:
+            return any(e.name.endswith(".json") for e in entries)
+    except OSError:
+        return False
 
 
 # -- state retention ----------------------------------------------------------

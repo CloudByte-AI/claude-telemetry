@@ -193,6 +193,25 @@ else {
     }
 }
 
+# The MCP server (the observation tool) starts through `uv tool run python`, which needs
+# uv 0.5.26 or newer. An older uv still runs everything else, so this only warns: an
+# existing uv is the user's own tool, updated when they choose.
+$UV_MINIMUM_VERSION = "0.5.26"
+
+function Write-UvUpdateHint {
+    param([string] $UvVersionText)
+    if ($UvVersionText -notmatch 'uv (\d+\.\d+\.\d+)') { return }
+    $installed = $Matches[1]
+    if ([version]$installed -ge [version]$UV_MINIMUM_VERSION) { return }
+    log "uv $installed is older than $UV_MINIMUM_VERSION - the observation tool cannot start"
+    Write-Host "[WARN] uv $installed is older than $UV_MINIMUM_VERSION, so the CloudByte observation tool cannot start."
+    Write-Host "  To fix it:"
+    Write-Host "  1. Run: uv self update"
+    Write-Host "  2. Restart Claude Code or Cursor."
+}
+
+Write-UvUpdateHint "$UV_VERSION"
+
 # ── Python ─────────────────────────────────────────────────────────────────────
 
 Write-Host ""
