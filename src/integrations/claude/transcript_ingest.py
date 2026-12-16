@@ -24,6 +24,13 @@ Linking rules (every one by Claude Code's own ids):
   5. Usage is counted once per model request (MODEL_REQUEST). On the legacy tables a
      request's usage is on its first tool call's TOOL_TOKENS row, and IO_TOKENS (one row per
      prompt) holds the turn's requests that called no tool.
+  6. A turn that began before the database's capture_since (SYNC_SOURCE, set when a database
+     that already held turns started the data capture: src/db/sync_change_log.py) is history
+     an earlier build stored: like copied history, nothing of it is written again, so a later
+     full read of an old transcript (SessionEnd, the capture sweep, a lost read position)
+     leaves those turns exactly as they were stored. The same holds for session events, cost
+     records and blocked prompts older than capture_since, and a read whose newest record is
+     older writes nothing. A new database has no capture_since: everything it reads is new.
 
 ingest_session() writes a parsed read and commits once, after every row, then saves
 observations (which commit on their own). ingest_transcript() is what the hooks call: it
@@ -63,6 +70,7 @@ class IngestResult:
     tools_new: int = 0
     tools_updated: int = 0
     unlinked_tools: int = 0
+    before_start_turns: int = 0   # turns older than capture_since, not written again (rule 6)
     agents: int = 0
     inputs: int = 0
     events: int = 0
@@ -76,7 +84,8 @@ class IngestResult:
     read: str = ""            # what the transcript read covered, for the log
 
     def summary(self) -> str:
-        return (f"turns {self.turns_bound} (created {self.prompts_created}, history {self.history_turns}), "
+        return (f"turns {self.turns_bound} (created {self.prompts_created}, history {self.history_turns}, "
+                f"before capture start {self.before_start_turns}), "
                 f"replies {self.responses}, messages {self.messages}, requests {self.requests}, "
                 f"tools new {self.tools_new} updated {self.tools_updated} unlinked {self.unlinked_tools}, "
                 f"agents {self.agents}, inputs {self.inputs}, events {self.events}, hook runs {self.hook_runs}, "
@@ -119,6 +128,30 @@ class _Ingest:
         self.pids_with_tools: Set[str] = {t.jsonl_prompt_id for t in model.tools.values() if t.jsonl_prompt_id}
         self.history: Set[str] = set()
         self.new_obs: List[tuple] = []
+        from src.db.sync_change_log import capture_since
+        self.capture_since: Optional[float] = capture_since(conn)   # rule 6; None: everything is new
+
+    def before_start(self, ts: Any) -> bool:
+        """Whether a record's time is before capture_since (rule 6). False without one, or for a
+        record with no readable time (it is written as before)."""
+        if self.capture_since is None or not ts:
+            return False
+        at = w._instant(ts)
+        return at is not None and at < self.capture_since
+
+    def mark_before_start(self) -> None:
+        """Rule 6: every turn that began before capture_since joins the history set, so no writer
+        touches it (its prompt row, reply, tools, messages, agent runs, inputs, outcome)."""
+        if self.capture_since is None:
+            return
+        for turn in self.model.turns_in_order():
+            if self.before_start(turn.timestamp or (turn.opener or {}).get("timestamp")):
+                self.history.add(turn.jsonl_prompt_id)
+                self.result.before_start_turns += 1
+
+    def old_record(self, pid: Optional[str], ts: Any) -> bool:
+        """A record of a turn this read does not hold, older than capture_since (rule 6)."""
+        return (not pid or pid not in self.model.turns) and self.before_start(ts)
 
     # -- prompt rows ------------------------------------------------------------------
     def opener_cwd(self) -> Optional[str]:
@@ -129,6 +162,9 @@ class _Ingest:
 
     def bind_turn(self, turn: Turn) -> None:
         pid = turn.jsonl_prompt_id
+        if pid in self.history:          # older than capture_since (rule 6): left as stored
+            self.rows[pid] = None
+            return
         row = w.find_prompt_row(self.cur, self.session_id, pid)
         link = None
         if row is None and turn.opener is not None:
@@ -278,7 +314,7 @@ class _Ingest:
     # -- the rest -----------------------------------------------------------------------
     def write_messages(self) -> None:
         for msg in self.model.messages.values():
-            if msg.jsonl_prompt_id in self.history:
+            if msg.jsonl_prompt_id in self.history or self.old_record(msg.jsonl_prompt_id, msg.timestamp):
                 continue
             row = self.work_row(msg.agent_id, msg.jsonl_prompt_id)
             if msg.counts_usage:
@@ -327,7 +363,7 @@ class _Ingest:
 
     def write_tools(self) -> None:
         for tool in sorted(self.model.tools.values(), key=lambda t: t.agent_id is not None):
-            if tool.jsonl_prompt_id in self.history:
+            if tool.jsonl_prompt_id in self.history or self.old_record(tool.jsonl_prompt_id, tool.started_at):
                 continue
             if tool.status is None and not tool.has_result:
                 continue   # still running: a later read stores it
@@ -367,7 +403,8 @@ class _Ingest:
             if not agent.runs:
                 continue
             runs = sorted(agent.runs.values(), key=lambda r: r.order)
-            if all(r.jsonl_prompt_id in self.history for r in runs):
+            if all(r.jsonl_prompt_id in self.history or self.old_record(r.jsonl_prompt_id, r.started_at)
+                   for r in runs):
                 continue
             meta = agent.meta or {}
             launch = self.model.tools.get(agent.parent_tool_use_id or "")
@@ -394,7 +431,7 @@ class _Ingest:
                 "ended_at": _ist(latest.ended_at) if latest.status in ("completed", "interrupted") else None,
                 "link_method": agent.link_method})
             for run in runs:
-                if run.jsonl_prompt_id in self.history:
+                if run.jsonl_prompt_id in self.history or self.old_record(run.jsonl_prompt_id, run.started_at):
                     continue
                 msgs = [self.model.messages[m] for m in run.message_ids if m in self.model.messages]
                 used = [m.tokens() for m in msgs if m.counts_usage]
@@ -415,7 +452,7 @@ class _Ingest:
 
     def write_inputs_events_hooks(self) -> None:
         for inp in self.model.inputs.values():
-            if inp.jsonl_prompt_id in self.history:
+            if inp.jsonl_prompt_id in self.history or self.old_record(inp.jsonl_prompt_id, inp.timestamp):
                 continue
             w.upsert_turn_input(self.cur, {
                 "input_id": inp.input_id, "session_id": self.session_id, "prompt_id": self.row_of(inp.jsonl_prompt_id),
@@ -424,6 +461,8 @@ class _Ingest:
                 "timestamp": _ist(inp.timestamp)})
             self.result.inputs += 1
         for ev in self.model.events.values():
+            if ev.jsonl_prompt_id in self.history or self.before_start(ev.timestamp):
+                continue
             w.insert_session_event(self.cur, {
                 "event_id": ev.event_id, "session_id": self.session_id, "event_type": ev.event_type,
                 "name": ev.name, "jsonl_prompt_id": ev.jsonl_prompt_id, "details": ev.details,
@@ -432,11 +471,15 @@ class _Ingest:
         now = get_now_ist_iso()
         for cost in self.model.costs.values():
             start = cost.get("process_start")
+            if self.before_start(to_ist(start) if start else None):   # a process that ran before capture_since
+                continue
             w.upsert_session_cost(self.cur, {
                 "session_id": self.session_id, "process_started_at": to_ist(start) if start else "unknown",
                 "updated_at": now, **cost})
             self.result.costs += 1
         for run in self.model.hook_runs.values():
+            if self.before_start(run.timestamp):
+                continue
             w.insert_hook_run(self.cur, {
                 "run_id": run.run_id, "session_id": self.session_id, "hook_event": run.hook_event,
                 "hook_command": run.hook_command, "outcome": run.outcome, "duration_ms": run.duration_ms,
@@ -521,6 +564,8 @@ class _Ingest:
         from src.integrations.claude.transcript_parser import turn_input_id
         removed = 0
         for blocked in self.model.blocked:
+            if self.before_start(blocked.timestamp):   # rule 6: what an earlier build stored stays
+                continue
             kind = kinds.classify_hook_prompt(blocked.text)
             if blocked.running_pid:
                 input_kind = kinds.MID_TURN_MESSAGE if kind.kind in kinds.HUMAN_OPENER_KINDS else kind.kind
@@ -534,6 +579,11 @@ class _Ingest:
         return removed
 
     def run(self) -> IngestResult:
+        if self.capture_since is not None and self.before_start(self.latest_activity()):
+            # Rule 6: everything this read holds is older than capture_since: nothing to write.
+            self.result.before_start_turns = len(self.model.turns)
+            return self.result
+        self.mark_before_start()
         removed = self.drop_blocked()
         if not self.has_activity():
             if removed:

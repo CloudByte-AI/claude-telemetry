@@ -30,17 +30,38 @@ trigger body gets a new version, and ensure_sync_change_log() replaces the old t
 
 Key format: the table's key column as text; for a two-column key, the two values joined by
 U+001F (unit separator).
+
+SYNC_SOURCE (key, value), set up with the log and never synced itself:
+  source_id      this database's own id (32 hex characters), made once. seq only grows within
+                 one database file, so a consumer that finds another id knows the file was
+                 replaced and reads its log from the start.
+  capture_since  when this database started the data capture (UTC ISO), set once, when
+                 SYNC_SOURCE is created on a database that already held turns an earlier plugin
+                 build stored (never added later). Those turns are not
+                 captured again: a later read of an old transcript leaves them as they were
+                 stored (src/integrations/claude/transcript_ingest.py), so the log carries no
+                 history of them either. A new database has none: everything it reads is new.
+Both values are written with INSERT OR IGNORE, so a copy running later never replaces them.
 """
 
 import re
 import sqlite3
-from typing import Dict, List, Tuple
+from datetime import datetime
+from typing import Dict, List, Optional, Tuple
 
 from src.common.logging import get_logger
 
 logger = get_logger(__name__)
 
 LOG_TABLE = "SYNC_CHANGE_LOG"
+SOURCE_TABLE = "SYNC_SOURCE"
+
+SOURCE_TABLE_DDL = """
+CREATE TABLE IF NOT EXISTS SYNC_SOURCE (
+    key   TEXT PRIMARY KEY,   -- source_id | capture_since
+    value TEXT NOT NULL
+)
+"""
 
 LOG_TABLE_DDL = """
 CREATE TABLE IF NOT EXISTS SYNC_CHANGE_LOG (
@@ -124,13 +145,53 @@ def _trigger_body(table: str, key_sql: str, op: str) -> str:
             f"VALUES ('{table}', {key_sql}, '{op}', {_NOW});")
 
 
+def ensure_sync_source(cursor: sqlite3.Cursor) -> None:
+    """Create SYNC_SOURCE with this database's id; capture_since is decided once, when the table
+    is created: set if the database already holds stored turns (see the module docstring), never
+    added later (the schema setup runs again from many hooks: a new database's first prompts
+    must not give it a capture start). Idempotent; the caller commits."""
+    existed = cursor.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
+                             (SOURCE_TABLE,)).fetchone()
+    cursor.execute(SOURCE_TABLE_DDL)
+    cursor.execute(f"INSERT OR IGNORE INTO {SOURCE_TABLE} (key, value) VALUES ('source_id', lower(hex(randomblob(16))))")
+    if existed:
+        return
+    has_prompts = cursor.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'USER_PROMPT'").fetchone()
+    if has_prompts and cursor.execute("SELECT 1 FROM USER_PROMPT LIMIT 1").fetchone():
+        cursor.execute(f"INSERT OR IGNORE INTO {SOURCE_TABLE} (key, value) VALUES ('capture_since', {_NOW})")
+
+
+def needs_sync_source(conn: sqlite3.Connection) -> bool:
+    """True for a database that has the log but no SYNC_SOURCE yet (set up by a build before
+    it): one sqlite_master read."""
+    names = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table' AND name IN (?, ?)",
+                                        (LOG_TABLE, SOURCE_TABLE)).fetchall()}
+    return LOG_TABLE in names and SOURCE_TABLE not in names
+
+
+def capture_since(conn: sqlite3.Connection) -> Optional[float]:
+    """capture_since as seconds since the epoch, or None (a new database, or no SYNC_SOURCE)."""
+    try:
+        row = conn.execute(f"SELECT value FROM {SOURCE_TABLE} WHERE key = 'capture_since'").fetchone()
+    except sqlite3.Error:
+        return None
+    if not row or not row[0]:
+        return None
+    try:
+        return datetime.fromisoformat(str(row[0]).replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
 def ensure_sync_change_log(cursor: sqlite3.Cursor) -> int:
     """Create the log table and the triggers of every synced table that exists, and drop
     this module's triggers of an older TRIGGER_VERSION (never a newer version's, never those of
-    a table it does not log, never anyone else's). Idempotent: when everything is in place it costs one
+    a table it does not log, never anyone else's), and SYNC_SOURCE (ensure_sync_source).
+    Idempotent: when everything is in place it costs one
     sqlite_master read and one PRAGMA per synced table. A table without its key columns (an
     older shape) gets no triggers. Returns how many triggers it created. The caller commits."""
     cursor.execute(LOG_TABLE_DDL)
+    ensure_sync_source(cursor)
     rows = cursor.execute("SELECT name, type FROM sqlite_master WHERE type IN ('table', 'trigger')").fetchall()
     tables = {name for name, kind in rows if kind == "table"}
     triggers = {name for name, kind in rows if kind == "trigger"}
