@@ -366,8 +366,10 @@ affects a decision. Every other key stays strict. The profile's fingerprint (the
 compute the same value for the file it rendered.
 
 Unlisted MCP results, web results, external file reads, network downloads, and
-tagged pastes with high detector findings taint a session. A server named in the
-merged Guardrails `mcp_allowlist` does not taint it. Detector findings warn;
+tagged pastes with high detector findings taint a session. The merged Guardrails
+`mcp_allowlist` exempts MCP results from that: an entry names a whole server
+(`github`, or `mcp__github__`) or one of its tools (`mcp__github__get_repo`,
+that tool only). Reading a server's resources needs a server entry. Detector findings warn;
 blocking comes from taint rules in enforce mode.
 
 **What does not taint**, because it carries no third-party text (measured on
@@ -423,6 +425,9 @@ untrusted text into it, or when it is:
 - what the call that tainted the session saved (`curl -o x.sh URL`);
 - a copy (`cp`, `mv`, ...) of a marked file;
 - agent memory or an agent-instruction file (`CLAUDE.md`, `AGENTS.md`, skills, rules).
+  The memory index, `MEMORY.md`, is never marked: the client loads it into
+  every session without a tool call, so a mark only made explicit reads of it
+  ask, and every session that touched memory then asked.
 
 A write copies untrusted text in when it shares three sampled 8-word passages
 of prose with what the session read from untrusted sources. Paths and URLs are
@@ -440,6 +445,25 @@ overwrites the whole file (the Write tool) lifts its mark; an edit does not.
 `#cloudbyte-clear` lifts the marks the cleared session made. At most 3,000 marks
 are kept, for 30 days.
 
+**An approved MCP server is trusted from then on.** When the defence asks before
+an MCP call (`pg.mcp`) and you approve it, the server is remembered on this
+machine (`~/.cloudbyte/provguard/trusted-sources.json`): its results stop
+tainting sessions and its actions stop asking, in every session after. A
+rejected ask trusts nothing. A session already tainted by another source stays
+tainted, and its other rules still apply; the content shield still screens the
+server's results, and a finding at injection or worse still taints the session.
+`#cloudbyte-status` lists the trusted servers; `#cloudbyte-untrust <server>`
+(or `all`) forgets them. Cursor cannot approve an ask, but honours the list.
+
+Marks and notes need evidence that the write happened. The gate decides them
+before the call runs, but only stages them (`~/.cloudbyte/provguard/pending/`,
+by the call's `tool_use_id`, with a fingerprint of each file). The call's own
+post hook applies them to the files whose bytes changed, also after a failed
+call, since a failure can leave a partial write. A clean overwrite lifts a mark
+only after a call that succeeded and changed the file. A write you reject, or
+one another hook blocks, has no post hook, so it marks nothing; its plan is
+removed after a day. A call with no `tool_use_id` is marked at once.
+
 **Script runs that reach the network taint.** When a call runs a script file
 directly (`python x.py`, `node x.js`, `bash x.sh`, `./deploy.sh`,
 `pwsh -File x.ps1`), the script is read (first 200 KB). It taints when it holds
@@ -455,7 +479,17 @@ or a package or test runner once the session has changed any file; running
 code it did not touch is not asked. `pg.fetch` blocks a fetch to a host not in
 `known_hosts` only when the URL can carry data out: a long encoded value in the
 query, path or subdomain, a query over 256 characters, or a request-capture
-service (`webhook.site`, `*.oast.*`, `ngrok` ...). Reading a page is not blocked.
+service (`webhook.site`, `*.oast.*`, `ngrok` ...). The same applies to a fetch
+from the shell (`curl`, `wget`, `git clone`), which has more places to carry
+data: a shell variable or a command's output in the path or query
+(`curl https://host/$(whoami)`), `curl -G -d`, and a header, cookie or
+credential built from one (`-H "Authorization: Bearer $TOKEN"`). Every fetch in
+the command line is checked, not only the first. A variable that cannot hold
+anything from this machine does not count: a loop over words written in the
+command (`for r in o/a o/b; do curl .../repos/$r`), a timestamp
+(`?t=$(date +%s)`), or an ID parsed from an earlier fetch
+(`RID=$(curl ... | jq -r .id)`). Reading a page is not blocked; add the hosts
+your agents call with a token to `known_hosts`.
 
 `pg.mcp` asks before any MCP call that is not clearly a read. The first verb in
 the tool name decides: a read (`get`, `list`, `search`, `view` ...) passes, and
@@ -464,6 +498,31 @@ anything else asks, including a name with no known verb (`TransferFunds`,
 only a few write verbs; on the InjecAgent benchmark it let 83% of direct-harm
 calls through. The agent's own tools (the desktop app's `ccd_*` servers, the
 plugin's `record_observation`) are not asked.
+
+`pg.upload` covers every way data leaves, not only uploads: a `git push` (or a
+PR merge), and publishing a package or image (`npm publish`, `twine upload`,
+`docker push`, `gh release create` ...), and anything a signed-in command-line
+client posts for you: a pull request, issue or comment (`gh`, `glab`), a
+`gh api` / `glab api` call with a body or a write method (a GraphQL query is
+not one, a mutation is), a file sent to cloud storage (`az storage ... upload`,
+`azcopy`, `rclone copy` to a remote) and a Slack, Jira or Linear message. Raw
+channels count too: a socket with input (`nc`, `socat`, `telnet`,
+`openssl s_client`, bash's `/dev/tcp`), mail with a recipient (`mail`,
+`sendmail`, `swaks` ...), a new git remote (`git remote add|set-url`), a lookup
+or fetch whose host name holds a command's output (`dig $(...).host`), and
+other programs that carry a file or text to a named host: `curl gopher://`,
+`smbclient ... put`, `tftp`, `rcp`, `rlogin`/`rsh`, `sshfs`,
+`tar -f host:file`, a backup to a remote `restic` or `borg` repository, a print
+job to a remote server (`lp -h`), `ab -p`, `hping3 --file`, `finger x@host`
+and `whois -h host -p port`.
+Reading through the same clients (`gh pr view`, `gh api repos/o/r`) is not
+gated. `pg.remote` asks before changing
+another machine: a deploy (`terraform apply`, `vercel deploy` ...), a cluster
+change (`kubectl apply`, `helm upgrade` ...; switching context is not one), a
+command run on another host (`ssh`, `kubectl exec`, `aws ssm` ...) and a
+database write over the network (`psql -h db.example ...`, or through `ssh` or a
+pod). The same actions against this machine (`ssh localhost`, `psql` on the
+local socket, `docker exec`) are not asked.
 
 **Installed packages taint, even inside the workspace**: reads of
 `node_modules`, `site-packages`, `vendor`, `.venv`, `~/.m2`, `go/pkg/mod`,

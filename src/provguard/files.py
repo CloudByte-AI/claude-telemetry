@@ -24,6 +24,8 @@ At most MAX_FILES marks are kept (the oldest go first), each for MAX_AGE.
 
 A clean session that overwrites a whole file (the Write tool) lifts its mark;
 an edit does not. #cloudbyte-clear lifts the marks the cleared session made.
+The gate decides marks, notes and lifts before a call runs; pending.py holds
+them until the call's post hook shows which files it really changed.
 Stdlib only: fastpath replays the same log with its own copy of key().
 """
 import hashlib
@@ -55,6 +57,12 @@ def key(path: str) -> str:
 
 def session_hash(session_id: str) -> str:
     return hashlib.sha256(str(session_id).encode("utf-8", "surrogatepass")).hexdigest()[:16]
+
+
+def is_memory_index(path: str) -> bool:
+    """The memory folder's index, MEMORY.md, which gate._mark_writes never marks."""
+    text = str(path).replace("\\", "/")
+    return text.rsplit("/", 1)[-1].lower() == "memory.md" and is_memory(text)
 
 
 def is_memory(path: str) -> bool:
