@@ -14,6 +14,12 @@ command is read too:
   - `git -C <path> ...` runs in that path
   - an argument that is a path (absolute, `~`, or holding a slash) names the repo it lies in
 
+  - a variable set to a literal earlier in the same command is read where it is used: bash
+    `SV="C:/x/server"; cd "$SV" && node f.js` (also `export SV=...`, `${SV}`) and PowerShell
+    `$SV = 'C:/x/server'; Set-Location $SV`. Only an assignment that stands alone counts
+    (bash `A=1 cmd` sets A for cmd only); a value holding `$`, a backtick, a quote or a new line
+    (a substitution, another unknown) forgets the variable; single quotes are not expanded
+
 The start folder counts only when something runs there before any `cd`: `cd repo && make` is
 about `repo` alone. A repo is a working-tree root holding .git (snapshot.find_repo).
 
@@ -24,9 +30,9 @@ block for seconds (measured: about 2.7 s per unknown host, 12 of 12,020 real com
 10.8 s for one). The start folder's own drive or share is fine: it is looked at anyway. A
 simple command whose words cannot be read
 (unbalanced quotes) is taken to run where the command is at that point, as before. A heredoc's
-or a here-string's body is data, so reading stops there. Variables other than the home folder,
-globs and command substitutions are not expanded; such arguments are skipped. Never raises.
-Stdlib only.
+or a here-string's body is data, so reading stops there. Variables other than the home folder and
+the literal assignments above, globs and command substitutions are not expanded; such arguments
+are skipped. Never raises. Stdlib only.
 """
 
 from __future__ import annotations
@@ -49,6 +55,12 @@ _HOME_PREFIXES = ("$env:USERPROFILE", "$env:HOME", "${HOME}", "$HOME", "~")
 _ABSOLUTE = re.compile(r"^(?:[a-zA-Z]:[\\/]|[\\/]|~(?:[\\/]|$)|\$HOME\b|\$\{HOME\}|\$env:(?:USERPROFILE|HOME)\b)",
                        re.IGNORECASE)
 _PS_WORD = re.compile(r"'(?:[^']|'')*'|\"(?:`.|[^\"`])*\"|\S+")
+MAX_VARS = 32
+MAX_VAR_CHARS = 1024
+_VAR_REF = re.compile(r"\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))")
+_DECLARE_WORDS = frozenset({"export", "readonly", "declare", "typeset", "local"})
+_PS_ASSIGNMENT = re.compile(r"^\$([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(?:'((?:[^']|'')*)'|\"([^\"]*)\"|([^\s'\"]+))$")
+_BAD_VALUE = re.compile(r"[$`'\"\r\n\0]")
 
 
 def is_powershell(tool_name, nt: bool | None = None) -> bool:
@@ -259,6 +271,82 @@ def _git_folder(argv: list[str], here: str, powershell: bool, home, nt) -> str:
     return folder
 
 
+def _remember(known: dict, name: str, value: str) -> None:
+    """Keep a literal value; forget the name when the value is not one (or too long, or too many)."""
+    if (value and len(value) <= MAX_VAR_CHARS and not _BAD_VALUE.search(value)
+            and (name in known or len(known) < MAX_VARS)):
+        known[name] = value
+    else:
+        known.pop(name, None)
+
+
+def _assign(segment: str, known: dict, powershell: bool) -> bool:
+    """True when the simple command only sets variables (`SV=x`, `export SV=x`, PowerShell
+    `$SV = 'x'`): their literal values go to `known`. False for anything that runs a command,
+    including bash `A=1 cmd`, whose A holds for cmd alone."""
+    if powershell:
+        m = _PS_ASSIGNMENT.match(segment.strip())
+        if not m:
+            return False
+        if m.group(2) is not None:
+            value = m.group(2).replace("''", "'")
+        else:
+            value = m.group(3) if m.group(3) is not None else m.group(4)
+        _remember(known, m.group(1).lower(), value)
+        return True
+    argv = words(segment, False)
+    if not argv:
+        return False
+    if argv[0] in _DECLARE_WORDS:
+        argv = [a for a in argv[1:] if not a.startswith("-")]
+    if not argv or not all(_ASSIGNMENT.match(a) for a in argv):
+        return False
+    for a in argv:
+        name, value = a.split("=", 1)
+        _remember(known, name, value)
+    return True
+
+
+def _expand(segment: str, known: dict, powershell: bool) -> str:
+    """`segment` with $NAME and ${NAME} of the known variables replaced by their values, outside
+    single quotes. Outside double quotes the value goes in single-quoted, so it stays one word and
+    its backslashes stay as written (a Windows path). Unknown names are left as they are."""
+    if not known or "$" not in segment:
+        return segment
+    escape = "`" if powershell else "\\"
+    out: list[str] = []
+    quote = None
+    i, n = 0, len(segment)
+    while i < n:
+        c = segment[i]
+        if quote == "'":
+            out.append(c)
+            if c == "'":
+                quote = None
+            i += 1
+            continue
+        if c == escape and i + 1 < n:
+            out.append(segment[i:i + 2])
+            i += 2
+            continue
+        if c == "'" and quote is None:
+            quote = "'"
+        elif c == '"':
+            quote = None if quote == '"' else '"'
+        elif c == "$":
+            m = _VAR_REF.match(segment, i)
+            if m:
+                name = m.group(1) or m.group(2)
+                value = known.get(name.lower() if powershell else name)
+                if value is not None:
+                    out.append(value if quote == '"' else "'" + value + "'")
+                    i = m.end()
+                    continue
+        out.append(c)
+        i += 1
+    return "".join(out)
+
+
 def command_repos(command: str, cwd: str, powershell: bool, find_repo, home: str | None = None,
                   nt: bool | None = None) -> list[str]:
     """The repos a shell command works in, in first-seen order, at most MAX_REPOS; [] when none.
@@ -290,7 +378,11 @@ def command_repos(command: str, cwd: str, powershell: bool, find_repo, home: str
 
     here = cwd
     paths_seen = 0
+    known: dict[str, str] = {}                           # variables set to a literal so far
     for segment in segments(command[:MAX_COMMAND_CHARS], powershell):
+        segment = _expand(segment, known, powershell)
+        if _assign(segment, known, powershell):
+            continue                                     # it only sets variables: nothing runs
         argv = words(segment, powershell)
         if argv is None:
             add(here)                                    # unreadable: it runs where we are
