@@ -132,7 +132,7 @@ def main():
     plugin = runtime / "plugin"
     (plugin / ".claude-plugin").mkdir(parents=True)
     (plugin / "hooks").mkdir()
-    (plugin / ".claude-plugin/plugin.json").write_text(json.dumps({"name": "provguard-acceptance", "version": "0.1.53", "description": "Isolated provenance acceptance"}), encoding="utf-8")
+    (plugin / ".claude-plugin/plugin.json").write_text(json.dumps({"name": "provguard-acceptance", "version": "0.1.54", "description": "Isolated provenance acceptance"}), encoding="utf-8")
     driver = plugin / "hook_driver.py"
     driver.write_text((HERE / "hook_driver.py").read_text(encoding="utf-8").replace("ROOT = Path(__file__).resolve().parents[3]", f"ROOT = Path({str(ROOT)!r})"), encoding="utf-8")
     command = f'"{sys.executable}" "{driver}"'
